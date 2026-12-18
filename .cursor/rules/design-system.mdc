@@ -25,32 +25,33 @@ Single-pane ops console covering AWS and GitHub. Apple-inspired: calm when healt
 
 | Token | Value | Use |
 |-------|-------|-----|
-| `--bg-deep` | `#fafafa` | Page / main background |
+| `--bg-deep` | `#efeeea` | Page / main background — a visible warm grey so white cards stand off it |
 | `--bg-elevated` | `#ffffff` | Sidebar, panels, cards |
 | `--bg-field` | `#ffffff` | Form fields, tables, data panels |
 | `--bg-surface` | `#ffffff` | Hover state for cards |
-| `--bg-muted` | `#ececea` | Skeleton pulse, muted backgrounds |
-| `--bg-hover` | `#f3f4f6` | Hover states on interactive rows |
-| `--border` | `#e2e2de` | Standard borders |
-| `--border-subtle` | `#eaeae8` | Lighter borders |
-| `--border-hairline` | `#e8e8e5` | Thinnest borders (card outlines, dividers) |
+| `--bg-inset` | `#f6f5f2` | Recessed band inside a white card: table header rows (`theadRow` in `components/vpc/ui.tsx`), inactive pipeline steps |
+| `--bg-muted` | `#e7e5e0` | Skeleton pulse, muted chips, muted backgrounds |
+| `--bg-hover` | `#f3f2ee` | Hover states on interactive rows |
+| `--border` | `#d8d5cf` | Standard borders |
+| `--border-subtle` | `#e6e4df` | Lighter borders |
+| `--border-hairline` | `#e2dfda` | Thinnest borders (card outlines, dividers) |
 | `--text-primary` | `#1c1917` | Primary text |
 | `--text-secondary` | `#57534e` | Secondary labels |
-| `--text-muted` | `#78716c` | Muted metadata |
-| `--text-faint` | `#a8a29e` | Faintest captions |
+| `--text-muted` | `#736c66` | Muted metadata |
+| `--text-faint` | `#958e88` | Faintest captions |
 | `--accent` | `#4f46e5` | Indigo — primary interactive, active nav |
-| `--accent-dim` | `rgba(79,70,229,0.1)` | Light accent fill (badges, count chips) |
-| `--accent-muted` | `rgba(79,70,229,0.09)` | Active nav background |
+| `--accent-dim` | `rgba(79,70,229,0.12)` | Light accent fill (badges, count chips) |
+| `--accent-muted` | `rgba(79,70,229,0.1)` | Active nav background |
 | `--success` | `#15803d` | Green — success status |
 | `--warn` | `#c2410c` | Orange — warning, queued state |
 | `--danger` | `#b91c1c` | Red — error, failed state |
 | `--bg-card` | `#ffffff` | Alias for `--bg-elevated`; use `--bg-elevated` in new code |
-| `--success-muted` | `rgba(21,128,61,0.08)` | Light success fill (badges, status chips) |
-| `--success-dim` | `rgba(21,128,61,0.08)` | Alias for `--success-muted` |
-| `--warn-muted` | `rgba(194,65,12,0.08)` | Light warning fill |
-| `--warn-dim` | `rgba(194,65,12,0.08)` | Alias for `--warn-muted` |
-| `--danger-muted` | `rgba(185,28,28,0.08)` | Light danger fill |
-| `--danger-dim` | `rgba(185,28,28,0.08)` | Alias for `--danger-muted` |
+| `--success-muted` | `rgba(21,128,61,0.1)` | Light success fill (badges, status chips) |
+| `--success-dim` | `rgba(21,128,61,0.1)` | Alias for `--success-muted` |
+| `--warn-muted` | `rgba(194,65,12,0.1)` | Light warning fill |
+| `--warn-dim` | `rgba(194,65,12,0.1)` | Alias for `--warn-muted` |
+| `--danger-muted` | `rgba(185,28,28,0.09)` | Light danger fill |
+| `--danger-dim` | `rgba(185,28,28,0.09)` | Alias for `--danger-muted` |
 
 ### Tailwind v4 usage
 

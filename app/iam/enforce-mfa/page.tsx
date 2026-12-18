@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAwsWorkspace } from "@/lib/context/aws-workspace-provider";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { FloatingActionBar } from "@/components/floating-action-bar";
+import { MfaTester } from "@/components/iam/mfa-tester";
 import {
   ENFORCE_MFA_POLICY_NAME,
   buildEnforceMfaPolicyDocument,
@@ -466,6 +467,8 @@ export default function IamEnforceMfaPage() {
           </pre>
         </details>
       </div>
+
+      <MfaTester partition={overview?.partition} users={users} />
 
       {result && <ResultPanel result={result} onDismiss={() => setResult(null)} />}
 

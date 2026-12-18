@@ -2,8 +2,10 @@ import type {
   RunnerHistoryStats,
   RunnerJob,
   RunnerJobResult,
+  RunnerOnVm,
   RunnerSnapshot,
   RunnerState,
+  RunnerSupervisor,
 } from "./types";
 
 /** Shape printed by the remote snapshot script (see `remote-script.ts`). */
@@ -26,22 +28,29 @@ export interface RawWorkerLog {
   actor?: string | null;
 }
 
+/** One runner folder on the VM. */
+export interface RawRunner {
+  dir: string;
+  runnerName: string | null;
+  runnerUrl: string | null;
+  listener: { pid: number; elapsedSec: number } | null;
+  worker: { pid: number; elapsedSec: number } | null;
+  supervisor: RunnerSupervisor | null;
+  runnerEvents: string[];
+  workers: RawWorkerLog[];
+}
+
 export interface RawSnapshot {
   collectedAt: number;
   hostname: string | null;
   vmUptimeSec: number | null;
   load: number[];
+  cpus: number | null;
   memTotal: number | null;
   memAvailable: number | null;
   diskTotal: number | null;
   diskFree: number | null;
-  runnerName: string | null;
-  runnerUrl: string | null;
-  listener: { pid: number; elapsedSec: number } | null;
-  worker: { pid: number; elapsedSec: number } | null;
-  pm2: { name: string | null; status: string | null; restarts: number | null } | null;
-  runnerEvents: string[];
-  workers: RawWorkerLog[];
+  runners: RawRunner[];
 }
 
 interface RunnerEvent {
@@ -119,7 +128,8 @@ function secondsBetween(from: string | null, to: string | null): number | null {
   return Math.max(0, Math.round((Date.parse(to) - Date.parse(from)) / 1000));
 }
 
-export function buildJobs(raw: RawSnapshot): RunnerJob[] {
+/** One runner's jobs, from its Runner and Worker logs. */
+export function buildJobs(raw: RawRunner): RunnerJob[] {
   const byPlan = new Map(parseRunnerEvents(raw.runnerEvents).map((e) => [e.planId, e]));
   const jobs: RunnerJob[] = [];
   const seen = new Set<string>();
@@ -208,29 +218,56 @@ export function computeStats(jobs: RunnerJob[], nowMs: number): RunnerHistorySta
   };
 }
 
+function runnerState(r: RawRunner): RunnerState {
+  return !r.listener ? "offline" : r.worker ? "busy" : "idle";
+}
+
+function latestVersion(r: RawRunner): string | null {
+  return [...r.workers].reverse().find((w) => w.version)?.version ?? null;
+}
+
+/** The VM's state: busy if any runner is busy, idle if any listener runs, else offline. */
+export function vmState(states: RunnerState[]): RunnerState {
+  return states.includes("busy") ? "busy" : states.includes("idle") ? "idle" : "offline";
+}
+
 export function buildSnapshot(raw: RawSnapshot): RunnerSnapshot {
-  const jobs = buildJobs(raw);
-  const state: RunnerState = !raw.listener ? "offline" : raw.worker ? "busy" : "idle";
-  const latestVersion = [...raw.workers].reverse().find((w) => w.version)?.version ?? null;
+  const perRunner = raw.runners.map((r) => ({ raw: r, jobs: buildJobs(r) }));
+  const runners: RunnerOnVm[] = perRunner.map(({ raw: r, jobs }) => ({
+    name: r.runnerName,
+    dir: r.dir,
+    state: runnerState(r),
+    version: latestVersion(r),
+    supervisor: r.supervisor,
+    listenerUptimeSec: r.listener?.elapsedSec ?? null,
+    currentJob: jobs.find((j) => j.result === "running") ?? null,
+  }));
+  const jobs = perRunner
+    .flatMap((p) => p.jobs)
+    .sort((a, b) => (b.startedAt ?? "").localeCompare(a.startedAt ?? ""));
+  const first = raw.runners[0] ?? null;
+  const versions = runners.map((r) => r.version).filter((v): v is string => v !== null);
 
   return {
     collectedAt: new Date(raw.collectedAt).toISOString(),
-    state,
-    runnerName: raw.runnerName,
-    runnerUrl: raw.runnerUrl,
-    runnerVersion: latestVersion,
+    state: vmState(runners.map((r) => r.state)),
+    runnerName: first?.runnerName ?? null,
+    runnerUrl: raw.runners.find((r) => r.runnerUrl)?.runnerUrl ?? null,
+    runnerVersion: versions.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0] ?? null,
     hostname: raw.hostname,
-    supervisor: raw.pm2,
-    listenerUptimeSec: raw.listener?.elapsedSec ?? null,
+    supervisor: first?.supervisor ?? null,
+    listenerUptimeSec: first?.listener?.elapsedSec ?? null,
+    runners,
     vm: {
       uptimeSec: raw.vmUptimeSec,
       load: raw.load,
+      cpus: raw.cpus ?? null,
       memTotal: raw.memTotal,
       memAvailable: raw.memAvailable,
       diskTotal: raw.diskTotal,
       diskFree: raw.diskFree,
     },
-    currentJob: jobs.find((j) => j.result === "running") ?? null,
+    currentJob: runners.find((r) => r.currentJob)?.currentJob ?? null,
     jobs,
     stats: computeStats(jobs, raw.collectedAt),
   };

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { WhatIf } from "@/components/costs/what-if";
 import { relativeTime } from "@/components/github/run-utils";
 import { Skeleton } from "@/components/layout/loading-skeleton";
 import { projectMonthEnd } from "@/lib/costs/rollup";
@@ -414,6 +415,8 @@ export default function CostsPage() {
               />
             ))}
           </section>
+
+          {view.ok.length > 0 && <WhatIf snapshot={snapshot} />}
 
           {view.services.length > 0 && <ServicesTable rows={view.services} period={snapshot.period} />}
 

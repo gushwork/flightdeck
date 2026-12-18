@@ -2,7 +2,7 @@
 
 import { consoleUrl } from "@/lib/vpc/links";
 import type { VpcDetail } from "@/lib/vpc/types";
-import { Card, Chip, ConsoleLink, CopyId, EmptyState, SectionTitle, StateChip, mono, plural } from "./ui";
+import { Card, Chip, ConsoleLink, CopyId, EmptyState, SectionTitle, StateChip, mono, plural, thCell, theadRow } from "./ui";
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -112,9 +112,9 @@ export function ConnectivityView({ vpc, region }: { vpc: VpcDetail; region: stri
           <Card className="overflow-x-auto p-0">
             <table className="w-full min-w-[720px] text-left text-xs">
               <thead>
-                <tr className="border-b border-(--border-hairline) text-(--text-muted)">
+                <tr className={theadRow}>
                   {["Service", "Type", "State", "Private DNS", "Attached to", ""].map((h) => (
-                    <th key={h} className="px-3 py-2 font-medium">
+                    <th key={h} className={thCell}>
                       {h}
                     </th>
                   ))}

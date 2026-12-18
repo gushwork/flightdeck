@@ -148,6 +148,32 @@ export interface GHWorkflowDetail {
   recentRuns: GHWorkflowRun[];
   yamlContent?: string;
   yamlTruncated: boolean;
+  /** Parsed `on:` block; null when the YAML could not be read. */
+  triggers?: WorkflowTriggers | null;
+}
+
+/** One event from a workflow's `on:` block, with the filters GitHub checks before it starts a run. */
+export interface WorkflowTriggerEvent {
+  /** Event name, e.g. `push`, `pull_request`, `schedule`. */
+  event: string;
+  branches?: string[];
+  branchesIgnore?: string[];
+  tags?: string[];
+  tagsIgnore?: string[];
+  paths?: string[];
+  pathsIgnore?: string[];
+  /** Activity types (`types:`), e.g. `opened` for pull_request. */
+  types?: string[];
+  /** Cron expressions (schedule only). */
+  crons?: string[];
+  /** Workflow names this one waits for (workflow_run only). */
+  workflows?: string[];
+}
+
+/** Client-safe view of a workflow's `on:` block, built by `lib/github/workflow-triggers.ts`. */
+export interface WorkflowTriggers {
+  /** Events in the order the YAML lists them. */
+  events: WorkflowTriggerEvent[];
 }
 
 // ─── Pure summary computation (client-safe, no Node.js deps) ─────────────────

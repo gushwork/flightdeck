@@ -3,33 +3,39 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { relativeTime } from "@/components/github/run-utils";
 import { hostedLabels, parseLabels } from "@/lib/runner/fleet-plan";
-import type { GhRunnerInfo, RunnerFleet, RunnerFleetAction, RunnerOperation, RunnerVm } from "@/lib/runner/types";
+import type { RunnerFleet, RunnerFleetAction, RunnerOperation, RunnerVm, SetLabelsResult } from "@/lib/runner/types";
+import {
+  HostedLabelWarning,
+  Labels,
+  dangerButton,
+  dangerSolid,
+  inputClass,
+  mono,
+  primaryButton,
+  runnerStatus,
+  secondaryButton,
+} from "./runner-ui";
+import { VmRunners, runnersSummary, type FleetAct } from "./runner-vm-runners";
 
 const API = "/api/github/runner/fleet";
 const OPS_POLL_MS = 5_000;
 const FLEET_POLL_MS = 30_000;
 
-const focusRing = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent)/20";
-const mono = "font-(family-name:--font-mono)";
-const inputClass = `w-full rounded-md border border-(--border) bg-(--bg-field) px-3 py-2 text-sm text-(--text-primary) outline-none transition-colors focus:border-(--accent) ${focusRing}`;
-const primaryButton = `rounded-lg bg-(--accent) px-3.5 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 ${focusRing}`;
-const secondaryButton = `rounded-lg border border-(--border) bg-(--bg-surface) px-3 py-1.5 text-xs font-medium text-(--text-secondary) transition-colors hover:bg-(--bg-hover) disabled:opacity-50 ${focusRing}`;
-const dangerButton = `rounded-lg border border-(--danger)/30 px-3 py-1.5 text-xs font-medium text-(--danger) transition-colors hover:bg-(--danger)/5 disabled:cursor-not-allowed disabled:opacity-50 ${focusRing}`;
-const dangerSolid = `rounded-lg bg-(--danger) px-3.5 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 ${focusRing}`;
-
 const isRunning = (o: RunnerOperation) => o.status === "running";
 
-function runnerStatus(runner: GhRunnerInfo | null): { label: string; color: string } {
-  if (!runner) return { label: "Not registered", color: "var(--text-faint)" };
-  if (runner.status === "offline") return { label: "Offline", color: "var(--danger)" };
-  return runner.busy ? { label: "Busy", color: "var(--accent)" } : { label: "Idle", color: "var(--success)" };
-}
+type ActionReply = { operation?: RunnerOperation; failed?: SetLabelsResult["failed"] };
 
-async function post(body: RunnerFleetAction): Promise<{ operation?: RunnerOperation }> {
+async function post(body: RunnerFleetAction): Promise<ActionReply> {
   const res = await fetch(API, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  const data = (await res.json().catch(() => ({}))) as { operation?: RunnerOperation; error?: string };
+  const data = (await res.json().catch(() => ({}))) as ActionReply & { error?: string };
   if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
   return data;
+}
+
+/** Operations started before `summary` existed (they survive dev-server reloads) fall back to kind + VM. */
+function operationTitle(op: RunnerOperation): string {
+  if (op.summary) return op.summary;
+  return `${op.kind === "create" ? "Create" : op.kind === "kill" ? "Kill" : op.kind} ${op.vm}`;
 }
 
 async function fetchFleet(): Promise<RunnerFleet> {
@@ -39,27 +45,12 @@ async function fetchFleet(): Promise<RunnerFleet> {
   return data.fleet;
 }
 
-function Labels({ labels }: { labels: string[] }) {
-  if (!labels.length) return null;
-  return (
-    <span className="flex flex-wrap gap-1">
-      {labels.map((l) => (
-        <span key={l} className={`rounded border border-(--border-hairline) px-1.5 py-px text-[11px] text-(--text-muted) ${mono}`}>
-          {l}
-        </span>
-      ))}
-    </span>
-  );
-}
-
 function OperationRow({ op }: { op: RunnerOperation }) {
   const color = op.status === "failed" ? "text-(--danger)" : op.status === "succeeded" ? "text-(--success)" : "text-(--accent)";
   return (
     <li className="px-4 py-3 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-(--text-primary)">
-          {op.kind === "create" ? "Create" : "Kill"} <span className={mono}>{op.vm}</span>
-        </span>
+        <span className="text-(--text-primary)">{operationTitle(op)}</span>
         <span className={color}>
           {op.status === "running" ? "In progress" : op.status === "succeeded" ? "Done" : "Failed"} · started {relativeTime(op.startedAt)}
         </span>
@@ -79,13 +70,22 @@ function OperationRow({ op }: { op: RunnerOperation }) {
 
 export interface RunnerFleetSummary {
   /** VMs in the resource group, or null until Azure answers. */
-  vms: number | null;
-  /** Create or kill operations still running. */
+  vms: RunnerVm[] | null;
+  /** Operations still running. */
   running: number;
 }
 
-/** Create and kill whole runner VMs in the runner resource group; each one registers itself with GitHub. */
-export function RunnerFleetPanel({ onSummary }: { onSummary?: (summary: RunnerFleetSummary) => void }) {
+/**
+ * Create and kill whole runner VMs in the runner resource group, and add, remove and relabel the runners
+ * on each one. `sshBlocked`: your IP cannot reach the VMs' SSH port, so changes made on a VM are disabled.
+ */
+export function RunnerFleetPanel({
+  onSummary,
+  sshBlocked = false,
+}: {
+  onSummary?: (summary: RunnerFleetSummary) => void;
+  sshBlocked?: boolean;
+}) {
   const [fleet, setFleet] = useState<RunnerFleet | null>(null);
   const [ops, setOps] = useState<RunnerOperation[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -126,11 +126,11 @@ export function RunnerFleetPanel({ onSummary }: { onSummary?: (summary: RunnerFl
     opsRef.current = ops;
   }, [ops]);
 
-  const vmCount = fleet ? fleet.vms.length : null;
+  const vmList = fleet?.vms ?? null;
   const runningCount = ops.filter(isRunning).length;
   useEffect(() => {
-    onSummary?.({ vms: vmCount, running: runningCount });
-  }, [onSummary, vmCount, runningCount]);
+    onSummary?.({ vms: vmList, running: runningCount });
+  }, [onSummary, vmList, runningCount]);
 
   // While something runs: watch its steps, reload the VM list when it finishes and every 30s.
   const running = ops.some(isRunning);
@@ -154,25 +154,30 @@ export function RunnerFleetPanel({ onSummary }: { onSummary?: (summary: RunnerFl
   }, [running, refresh]);
 
   const act = useCallback(
-    async (body: RunnerFleetAction, key: string, after?: () => void) => {
+    async (body: RunnerFleetAction, key: string, after?: () => void): Promise<ActionReply | null> => {
       setPending(key);
       setActionError(null);
       try {
-        const { operation } = await post(body);
+        const reply = await post(body);
+        const { operation } = reply;
         if (operation) setOps((prev) => [operation, ...prev.filter((o) => o.id !== operation.id)]);
         after?.();
         await refresh();
+        return reply;
       } catch (err) {
         setActionError(err instanceof Error ? err.message : String(err));
+        return null;
       } finally {
         setPending(null);
       }
     },
     [refresh],
   );
+  const vmAct: FleetAct = useCallback((body, key) => act(body, key), [act]);
 
   const busyVms = new Set(ops.filter(isRunning).map((o) => o.vm));
   const canCreate = fleet !== null && fleet.scope !== null && !fleet.githubError;
+  const taken = fleet ? [...fleet.vms.flatMap((v) => [v.name, ...v.runners.map((r) => r.name)]), ...fleet.orphans.map((r) => r.name)] : [];
   const formLabels = form ? parseLabels(form.labels) : [];
   const shadowing = hostedLabels(formLabels);
 
@@ -261,13 +266,7 @@ export function RunnerFleetPanel({ onSummary }: { onSummary?: (summary: RunnerFl
               className={`${inputClass} ${mono}`}
             />
           </label>
-          {shadowing.length > 0 && (
-            <p className="text-xs text-(--danger)">
-              {shadowing.join(", ")} {shadowing.length === 1 ? "is a GitHub-hosted label" : "are GitHub-hosted labels"}: jobs
-              meant for GitHub&apos;s own machines can land on this VM. Remove {shadowing.length === 1 ? "it" : "them"} unless
-              you want that.
-            </p>
-          )}
+          <HostedLabelWarning labels={shadowing} />
           <p className="text-[11px] text-(--text-muted)">
             Copies {fleet.template.name}: <span className={mono}>{fleet.template.image}</span>, {fleet.template.location}
             {fleet.template.zone && ` zone ${fleet.template.zone}`}
@@ -280,8 +279,9 @@ export function RunnerFleetPanel({ onSummary }: { onSummary?: (summary: RunnerFl
             ) : (
               " (its subnet's network security group)"
             )}
-            , so IPs allowed in SSH access can reach it too. First boot installs Docker and the latest runner, then
-            registers to {fleet.scope}. Azure bills it by the hour until you kill it.
+            , so IPs allowed in SSH access can reach it too. First boot installs Docker, Node, pm2 and the latest runner,
+            registers to {fleet.scope} and runs the runner under pm2. Add more runners to it afterwards. Azure bills it by
+            the hour until you kill it.
           </p>
           <div className="flex gap-2">
             <button type="submit" disabled={pending !== null} className={primaryButton}>
@@ -298,9 +298,10 @@ export function RunnerFleetPanel({ onSummary }: { onSummary?: (summary: RunnerFl
         <ul className="divide-y divide-(--border-hairline) overflow-hidden rounded-xl border border-(--border-hairline) bg-(--bg-elevated) shadow-sm">
           {fleet.vms.length === 0 && <li className="px-4 py-6 text-center text-sm text-(--text-muted)">No VMs in this resource group.</li>}
           {fleet.vms.map((vm: RunnerVm) => {
-            const status = runnerStatus(vm.runner);
+            const status = runnerStatus(vm.runners.find((r) => r.busy) ?? vm.runners.find((r) => r.status === "online") ?? vm.runners[0] ?? null);
             const locked = busyVms.has(vm.name);
             const confirming = killing?.vm === vm.name;
+            const anyBusy = vm.runners.some((r) => r.busy);
             return (
               <li key={vm.id} className="px-4 py-3">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -310,14 +311,15 @@ export function RunnerFleetPanel({ onSummary }: { onSummary?: (summary: RunnerFl
                       {vm.isConfigured && (
                         <span className="rounded bg-(--accent-muted) px-1.5 py-px text-[11px] text-(--accent)">read by this page</span>
                       )}
-                      <span className="inline-flex items-center gap-1.5 text-xs" style={{ color: status.color }}>
+                      <span className="inline-flex items-center gap-1.5 text-xs text-(--text-muted)">
                         <span className="h-2 w-2 rounded-full" style={{ backgroundColor: status.color }} aria-hidden />
-                        {status.label}
+                        {runnersSummary(vm.runners)}
                       </span>
                       {locked && <span className="text-xs text-(--accent)">operation in progress</span>}
                     </div>
                     <div className="text-xs text-(--text-muted)">
-                      {vm.size} · {vm.location}
+                      {vm.size}
+                      {vm.capacity && ` (${vm.capacity.vcpus} vCPU, ${vm.capacity.memoryGb} GB)`} · {vm.location}
                       {vm.zone && ` zone ${vm.zone}`}
                       {vm.publicIp && (
                         <>
@@ -327,14 +329,13 @@ export function RunnerFleetPanel({ onSummary }: { onSummary?: (summary: RunnerFl
                       {vm.powerState && ` · ${vm.powerState.replace(/^VM /, "")}`}
                       {vm.createdAt && ` · created ${relativeTime(vm.createdAt)}`}
                     </div>
-                    <Labels labels={vm.runner?.labels ?? []} />
                   </div>
                   {!confirming && (
                     <button
                       type="button"
                       onClick={() => setKilling({ vm: vm.name, typed: "" })}
-                      disabled={locked || vm.runner?.busy || pending !== null}
-                      title={vm.runner?.busy ? "Running a job. Wait for it to finish." : undefined}
+                      disabled={locked || anyBusy || pending !== null}
+                      title={anyBusy ? "A runner on this VM is running a job. Wait for it to finish." : undefined}
                       className={dangerButton}
                     >
                       Kill
@@ -344,8 +345,9 @@ export function RunnerFleetPanel({ onSummary }: { onSummary?: (summary: RunnerFl
                 {confirming && killing && (
                   <div className="mt-3 space-y-2 rounded-lg border border-(--danger)/20 bg-(--danger)/5 p-3 text-xs">
                     <p className="text-(--text-secondary)">
-                      Removes the runner from GitHub, then deletes the VM, its disk, network interface, public IP and its
-                      NSG if nothing else uses it. This cannot be undone.
+                      Removes {vm.runners.length > 1 ? `all ${vm.runners.length} runners` : "the runner"} from GitHub, then
+                      deletes the VM, its disk, network interface, public IP and its NSG if nothing else uses it. This cannot
+                      be undone.
                       {vm.isConfigured && " This is the VM the rest of this page reads; point Settings at another VM afterwards."}
                     </p>
                     <label className="block text-(--text-secondary)">
@@ -376,6 +378,15 @@ export function RunnerFleetPanel({ onSummary }: { onSummary?: (summary: RunnerFl
                     </div>
                   </div>
                 )}
+                <VmRunners
+                  vm={vm}
+                  taken={taken}
+                  canChange={canCreate}
+                  locked={locked}
+                  sshBlocked={sshBlocked}
+                  pending={pending}
+                  act={vmAct}
+                />
               </li>
             );
           })}

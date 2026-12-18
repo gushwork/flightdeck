@@ -4,7 +4,15 @@ import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RunConclusion, RunStatus } from "@/lib/github/types";
-import type { RunnerJob, RunnerJobResult, RunnerSnapshot, RunnerSshAccess, RunnerState } from "@/lib/runner/types";
+import type {
+  RunnerJob,
+  RunnerJobResult,
+  RunnerOnVm,
+  RunnerSnapshot,
+  RunnerSshAccess,
+  RunnerState,
+  RunnerSupervisor,
+} from "@/lib/runner/types";
 import { cn } from "@/lib/utils";
 import { RunnerFleetPanel, type RunnerFleetSummary } from "@/components/github/runner-fleet";
 import { RunnerSshAccessPanel } from "@/components/github/runner-ssh-access";
@@ -73,6 +81,20 @@ function shortRef(ref: string | null): string | null {
   return ref ? ref.replace(/^refs\/(heads|tags)\//, "") : null;
 }
 
+/** "github-runner-001", or "3 runners · 1 busy" when the VM has several. */
+function runnersLabel(snapshot: RunnerSnapshot): string {
+  const n = snapshot.runners.length;
+  if (n <= 1) return snapshot.runnerName ?? "runner";
+  const busy = snapshot.runners.filter((r) => r.state === "busy").length;
+  return `${n} runners${busy ? ` · ${busy} busy` : ""}`;
+}
+
+function supervisorText(s: RunnerSupervisor | null): string {
+  if (!s) return "no supervisor found";
+  const restarts = s.restarts !== null ? ` · ${s.restarts} ${s.restarts === 1 ? "restart" : "restarts"}` : "";
+  return `${s.kind}${s.kind === "pm2" && s.name ? ` ${s.name}` : ""} · ${s.status ?? "?"}${restarts}`;
+}
+
 function sshBadge(access: RunnerSshAccess | null): { text: string; className: string } | null {
   if (!access) return null;
   if (access.openToInternet) return { text: "Open", className: "bg-(--danger)/10 text-(--danger)" };
@@ -114,6 +136,45 @@ function StateDot({ state, size = "sm" }: { state: RunnerState; size?: "sm" | "m
       )}
       <span className={cn("relative inline-flex rounded-full", dim)} style={{ backgroundColor: color }} />
     </span>
+  );
+}
+
+function RunnerRow({ runner }: { runner: RunnerOnVm }) {
+  const meta = STATE_META[runner.state];
+  const job = runner.currentJob;
+  return (
+    <li className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1 px-4 py-3">
+      <div className="min-w-0">
+        <div className="flex items-center gap-2">
+          <StateDot state={runner.state} />
+          <span className={`${mono} text-sm text-(--text-primary)`}>{runner.name ?? "unregistered folder"}</span>
+          <span className="text-xs" style={{ color: meta.color }}>
+            {meta.label}
+          </span>
+        </div>
+        <p className="mt-0.5 truncate text-xs text-(--text-muted)">
+          {job ? (
+            <>
+              {job.name}
+              {job.repo && <span className={mono}> · {job.repo}</span>}
+              {job.startedAt && (
+                <>
+                  {" "}for <ElapsedTimer startedAt={job.startedAt} />
+                </>
+              )}
+            </>
+          ) : (
+            meta.hint
+          )}
+        </p>
+      </div>
+      <div className="text-right text-[11px] text-(--text-muted)">
+        <div>{supervisorText(runner.supervisor)}</div>
+        <div className={mono} title={runner.dir}>
+          {runner.version ? `v${runner.version} · ` : ""}up {formatUptime(runner.listenerUptimeSec)}
+        </div>
+      </div>
+    </li>
   );
 }
 
@@ -221,14 +282,20 @@ function RunnerPageInner() {
   const search = useSearchParams();
   const requested = search.get("tab");
   const tab: TabId = TABS.some((t) => t.id === requested) ? (requested as TabId) : "status";
+  // Which fleet VM the Status and Jobs tabs read; none = the VM set in Settings.
+  const vm = search.get("vm");
 
-  const [snapshot, setSnapshot] = useState<RunnerSnapshot | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // Tagged with the VM they came from, so switching VMs never shows the previous VM's data.
+  const [result, setResult] = useState<{ vm: string | null; snapshot: RunnerSnapshot } | null>(null);
+  const [failure, setFailure] = useState<{ vm: string | null; message: string } | null>(null);
+  const snapshot = result?.vm === vm ? result.snapshot : null;
+  const error = failure?.vm === vm ? failure.message : null;
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<ResultFilter>("all");
   const [access, setAccess] = useState<RunnerSshAccess | null>(null);
   const [fleet, setFleet] = useState<RunnerFleetSummary | null>(null);
   const stateRef = useRef<RunnerState | null>(null);
+  const vmRef = useRef(vm);
   // Polling SSH while the NSG blocks this machine only produces 10s timeouts, so pause it.
   const sshBlocked = access?.myIpAllowed === false;
   const blockedRef = useRef(false);
@@ -258,21 +325,37 @@ function RunnerPageInner() {
     openTab(TABS[next].id, true);
   };
 
+  const selectVm = (name: string) => {
+    const sp = new URLSearchParams(search.toString());
+    if (name) sp.set("vm", name);
+    else sp.delete("vm");
+    const qs = sp.toString();
+    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+  };
+
+  // Runs before the polling effect below, so a reply for the VM you just left is dropped.
+  useEffect(() => {
+    vmRef.current = vm;
+  }, [vm]);
+
   const load = useCallback(async () => {
     setLoading(true);
+    const switchedAway = () => vmRef.current !== vm;
     try {
-      const res = await fetch("/api/github/runner", { cache: "no-store" });
+      const url = vm ? `/api/github/runner?vm=${encodeURIComponent(vm)}` : "/api/github/runner";
+      const res = await fetch(url, { cache: "no-store" });
       const data = (await res.json().catch(() => ({}))) as { snapshot?: RunnerSnapshot; error?: string };
       if (!res.ok || !data.snapshot) throw new Error(data.error ?? `HTTP ${res.status}`);
+      if (switchedAway()) return;
       stateRef.current = data.snapshot.state;
-      setSnapshot(data.snapshot);
-      setError(null);
+      setResult({ vm, snapshot: data.snapshot });
+      setFailure(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!switchedAway()) setFailure({ vm, message: err instanceof Error ? err.message : String(err) });
     } finally {
-      setLoading(false);
+      if (!switchedAway()) setLoading(false);
     }
-  }, []);
+  }, [vm]);
 
   // Smart polling: faster while a job runs, paused while the tab is hidden.
   useEffect(() => {
@@ -330,6 +413,9 @@ function RunnerPageInner() {
   const diskUsed = snapshot ? usedPercent(snapshot.vm.diskTotal, snapshot.vm.diskFree) : null;
   const live = tab === "status" || tab === "jobs";
   const stale = Boolean(error || sshBlocked);
+  const fleetVms = fleet?.vms ?? null;
+  const defaultVm = fleetVms?.find((v) => v.isConfigured)?.name ?? null;
+  const showVmPicker = live && ((fleetVms?.length ?? 0) > 1 || vm !== null);
 
   const badges: Partial<Record<TabId, React.ReactNode>> = {
     jobs: snapshot ? (
@@ -341,7 +427,7 @@ function RunnerPageInner() {
           <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-(--accent) motion-reduce:animate-none" title="Operation in progress" aria-label="Operation in progress" />
         )}
         {fleet.vms !== null && (
-          <span className={`rounded-lg bg-(--bg-muted) px-1.5 text-[10px] tabular-nums text-(--text-muted) ${mono}`}>{fleet.vms}</span>
+          <span className={`rounded-lg bg-(--bg-muted) px-1.5 text-[10px] tabular-nums text-(--text-muted) ${mono}`}>{fleet.vms.length}</span>
         )}
       </span>
     ) : null,
@@ -394,7 +480,7 @@ function RunnerPageInner() {
                   <span className="font-medium" style={{ color: meta.color }}>
                     {meta.label}
                   </span>
-                  <span className={mono}>{snapshot.runnerName ?? "runner"}</span>
+                  <span className={mono}>{runnersLabel(snapshot)}</span>
                   <span className="text-(--text-faint)">
                     {stale ? "last seen" : "updated"} {relativeTime(snapshot.collectedAt)}
                   </span>
@@ -407,30 +493,50 @@ function RunnerPageInner() {
             </p>
           </div>
           {live && (
-            <button
-              type="button"
-              onClick={() => void load()}
-              disabled={loading || sshBlocked}
-              className={`rounded-lg border border-(--border) bg-(--bg-surface) p-1.5 text-(--text-muted) transition-colors hover:bg-(--bg-hover) hover:text-(--accent) disabled:opacity-50 ${focusRing}`}
-              aria-label="Refresh runner status"
-              title="Refresh runner status"
-            >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 16 16"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                className={loading ? "animate-spin" : ""}
-                aria-hidden
+            <div className="flex shrink-0 items-center gap-2">
+              {showVmPicker && (
+                <label className="flex items-center gap-1.5 text-xs text-(--text-muted)">
+                  VM
+                  <select
+                    value={vm ?? defaultVm ?? ""}
+                    onChange={(e) => selectVm(e.target.value === defaultVm ? "" : e.target.value)}
+                    className={`max-w-48 rounded-lg border border-(--border) bg-(--bg-surface) py-1.5 pl-2 pr-1 text-xs text-(--text-secondary) transition-colors hover:bg-(--bg-hover) ${mono} ${focusRing}`}
+                  >
+                    {!defaultVm && <option value="">VM set in Settings</option>}
+                    {vm && !fleetVms?.some((v) => v.name === vm) && <option value={vm}>{vm}</option>}
+                    {fleetVms?.map((v) => (
+                      <option key={v.id} value={v.name} disabled={!v.publicIp}>
+                        {`${v.name}${v.isConfigured ? " (default)" : ""}${v.publicIp ? "" : " · no public IP"}`}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <button
+                type="button"
+                onClick={() => void load()}
+                disabled={loading || sshBlocked}
+                className={`rounded-lg border border-(--border) bg-(--bg-surface) p-1.5 text-(--text-muted) transition-colors hover:bg-(--bg-hover) hover:text-(--accent) disabled:opacity-50 ${focusRing}`}
+                aria-label="Refresh runner status"
+                title="Refresh runner status"
               >
-                <path d="M13.5 8a5.5 5.5 0 11-1.5-3.8" />
-                <path d="M12 1v4h-4" />
-              </svg>
-            </button>
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className={loading ? "animate-spin" : ""}
+                  aria-hidden
+                >
+                  <path d="M13.5 8a5.5 5.5 0 11-1.5-3.8" />
+                  <path d="M12 1v4h-4" />
+                </svg>
+              </button>
+            </div>
           )}
         </div>
 
@@ -481,7 +587,7 @@ function RunnerPageInner() {
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-baseline gap-x-3">
                     <h2 className="text-base font-semibold text-(--text-primary)">{meta!.label}</h2>
-                    <span className={`${mono} text-xs text-(--text-muted)`}>{snapshot.runnerName ?? "runner"}</span>
+                    <span className={`${mono} text-xs text-(--text-muted)`}>{runnersLabel(snapshot)}</span>
                   </div>
                   {snapshot.currentJob ? (
                     <p className="mt-1 text-sm text-(--text-secondary)">
@@ -505,16 +611,22 @@ function RunnerPageInner() {
                   {snapshot.runnerUrl ? snapshot.runnerUrl.replace("https://github.com/", "") : "—"}
                 </Detail>
                 <Detail label="Runner version">{snapshot.runnerVersion ?? "—"}</Detail>
-                <Detail label="Listener up">{formatUptime(snapshot.listenerUptimeSec)}</Detail>
-                <Detail label="Supervisor">
-                  {snapshot.supervisor
-                    ? `pm2 ${snapshot.supervisor.name ?? ""} · ${snapshot.supervisor.status ?? "?"}`
-                    : "none detected"}
-                </Detail>
-                <Detail label="Restarts">{snapshot.supervisor?.restarts ?? "—"}</Detail>
+                <Detail label="CPUs">{snapshot.vm.cpus ?? "—"}</Detail>
                 <Detail label="VM uptime">{formatUptime(snapshot.vm.uptimeSec)}</Detail>
                 <Detail label="Load (1/5/15m)">{snapshot.vm.load.length ? snapshot.vm.load.join(" / ") : "—"}</Detail>
+                <Detail label="Runners">{snapshot.runners.length}</Detail>
+                <Detail label="Busy now">{snapshot.runners.filter((r) => r.state === "busy").length}</Detail>
               </dl>
+
+              {snapshot.runners.length > 0 ? (
+                <ul className="-mx-5 -mb-5 mt-5 divide-y divide-(--border-hairline) border-t border-(--border-hairline)">
+                  {snapshot.runners.map((r) => (
+                    <RunnerRow key={r.dir} runner={r} />
+                  ))}
+                </ul>
+              ) : (
+                <p className="mt-4 text-xs text-(--text-muted)">No runner folders found on this VM (~/actions-runner or ~/runners/*).</p>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
@@ -562,11 +674,10 @@ function RunnerPageInner() {
           <>
             <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-(--text-muted)">
-                From the logs on <span className={mono}>{snapshot.runnerName ?? "the runner VM"}</span>
+                From the logs {snapshot.runners.length > 1 ? `of ${snapshot.runners.length} runners ` : ""}on{" "}
+                <span className={mono}>{snapshot.hostname ?? snapshot.runnerName ?? "the runner VM"}</span>
                 {stats?.oldestAt && `. Oldest kept job started ${relativeTime(stats.oldestAt)}`}.
-                {fleet?.vms !== null && fleet !== null && fleet.vms > 1 && (
-                  <> Jobs on your other {fleet.vms - 1 === 1 ? "VM are" : `${fleet.vms - 1} VMs are`} not listed here.</>
-                )}
+                {showVmPicker && " Switch VMs with the picker at the top."}
               </p>
               <div className="flex gap-1" role="group" aria-label="Filter by result">
                 {(["all", "failure", "success"] as const).map((f) => (
@@ -595,7 +706,7 @@ function RunnerPageInner() {
       </section>
 
       <section id="runner-panel-vms" role="tabpanel" aria-labelledby="runner-tab-vms" hidden={tab !== "vms"}>
-        <RunnerFleetPanel onSummary={setFleet} />
+        <RunnerFleetPanel onSummary={setFleet} sshBlocked={sshBlocked} />
       </section>
 
       <section id="runner-panel-ssh" role="tabpanel" aria-labelledby="runner-tab-ssh" hidden={tab !== "ssh"}>

@@ -7,37 +7,39 @@
 }
 
 :root {
-  /* Page chrome vs. content: main/sidebar use deep/elevated; fields, tables, cards use field/surface */
-  --bg-deep: #fafafa;
+  /* Page chrome vs. content: the canvas (deep) is a visible warm grey so white cards stand off it */
+  --bg-deep: #efeeea;
   --bg-elevated: #ffffff;
   /* Form fields, secondary buttons, tables, data panels */
   --bg-field: #ffffff;
   --bg-surface: #ffffff;
   --bg-card: #ffffff;
-  --bg-muted: #ececea;
-  --bg-hover: #f3f4f6;
-  --border: #e2e2de;
-  --border-subtle: #eaeae8;
-  --border-hairline: #e8e8e5;
+  /* Recessed band inside a white card: table header rows, inactive pipeline steps, inset panels */
+  --bg-inset: #f6f5f2;
+  --bg-muted: #e7e5e0;
+  --bg-hover: #f3f2ee;
+  --border: #d8d5cf;
+  --border-subtle: #e6e4df;
+  --border-hairline: #e2dfda;
   --text-primary: #1c1917;
   --text-secondary: #57534e;
-  --text-muted: #78716c;
-  --text-faint: #a8a29e;
+  --text-muted: #736c66;
+  --text-faint: #958e88;
   --accent: #4f46e5;
-  --accent-dim: rgba(79, 70, 229, 0.1);
-  --accent-muted: rgba(79, 70, 229, 0.09);
+  --accent-dim: rgba(79, 70, 229, 0.12);
+  --accent-muted: rgba(79, 70, 229, 0.1);
   --success: #15803d;
-  --success-muted: rgba(21, 128, 61, 0.08);
+  --success-muted: rgba(21, 128, 61, 0.1);
   /* --success-dim is an alias for --success-muted */
-  --success-dim: rgba(21, 128, 61, 0.08);
+  --success-dim: rgba(21, 128, 61, 0.1);
   --warn: #c2410c;
-  --warn-muted: rgba(194, 65, 12, 0.08);
+  --warn-muted: rgba(194, 65, 12, 0.1);
   /* --warn-dim is an alias for --warn-muted */
-  --warn-dim: rgba(194, 65, 12, 0.08);
+  --warn-dim: rgba(194, 65, 12, 0.1);
   --danger: #b91c1c;
-  --danger-muted: rgba(185, 28, 28, 0.08);
+  --danger-muted: rgba(185, 28, 28, 0.09);
   /* --danger-dim is an alias for --danger-muted */
-  --danger-dim: rgba(185, 28, 28, 0.08);
+  --danger-dim: rgba(185, 28, 28, 0.09);
 }
 
 body {
