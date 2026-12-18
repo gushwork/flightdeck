@@ -71,6 +71,8 @@ Target: single operator managing secrets, Amplify env configuration, access find
 │   ├── types.ts            # GHRepo, GHWorkflowRun, GHWorkflow, GHRunsSummary DTOs + status/conclusion union types; GHWorkflowListItem/Detail; computeSummary (client-safe); WorkflowDispatchInputSpec / WorkflowDispatchSchemaResponse
 │   ├── github-urls.ts      # Client-safe: isValidHttpsBadgeUrl, githubActionsWorkflowPageUrl (Actions UI vs file blob)
 │   ├── workflow-dispatch-schema.ts # Server-only: yaml → parse workflow_dispatch.inputs
+│   ├── workflow-triggers.ts # Server-only: yaml (failsafe schema) → `on:` block as WorkflowTriggers on GHWorkflowDetail.triggers; null on bad YAML
+│   ├── trigger-match.ts    # Client-safe: GitHub filter-pattern globs, evaluateTrigger (event → ref filter → path filter → outcome), describeCron / nextCronRuns (UTC)
 │   ├── workflow-dispatch-client.ts # initialDispatchInputValues, validate, serialize for POST body
 │   ├── actions.ts          # listUserRepos, listWorkflows, listRepoRuns, listAllRuns (batched parallel); rerun/rerunFailed/cancel/dispatch/enable/disable/getRunLogsUrl; fetchAllWorkflowsFast; getWorkflowDetail
 │   ├── secrets-types.ts    # Client-safe DTOs for secrets hub inventory, mutations, drift
@@ -85,19 +87,20 @@ Target: single operator managing secrets, Amplify env configuration, access find
 │   ├── secrets-dependabot.ts / secrets-codespaces.ts # Wave 3 platform fetchers
 │   └── secrets-platform-registry.ts # PLATFORM_FETCHERS plugin list for indexer
 ├── lib/runner/
-│   ├── types.ts            # Client-safe RunnerSnapshot / RunnerJob / RunnerConfigView / RunnerSshAccess / RunnerFleet / RunnerOperation DTOs
+│   ├── types.ts            # Client-safe RunnerSnapshot (per-VM, with `runners: RunnerOnVm[]` and merged jobs) / RunnerJob / RunnerSupervisor (pm2 | systemd) / RunnerConfigView / RunnerSshAccess / RunnerFleet (`RunnerVm.runners`, `capacity`) / RunnerOperation (`summary`) / SetLabelsResult DTOs
 │   ├── config.ts           # Server-only: host/user/GitHub scope from Settings file (`~/.flightdeck/runner-vm.json`) > env (`RUNNER_VM_*`, `RUNNER_GITHUB_SCOPE`) / `.env.azure`; validation; `configView()` (tested in config.test.ts)
-│   ├── fleet-plan.ts       # Pure: VM/size/label/scope validation, nextRunnerName, hosted-label warning, runner release + SHA parsing, first-boot bootstrap script (Docker + runner + svc), orphan registrations (tested in fleet-plan.test.ts)
-│   ├── fleet.ts            # Server-only: runner VMs in the template VM's resource group joined to GitHub runners; create (copy template VM, attach the template NIC's NSG so one SSH allowlist covers every runner — `--nsg ""` when the template has none and the subnet NSG governs; failure cleanup never deletes that shared NSG; cloud-init registration, Entra login + VM Admin Login role, wait for online) and kill (deregister, delete VM/NIC/IP/disks/unused NSG) as background operations on globalThis
-│   ├── parse.ts            # Pure: pairs Runner-log events with Worker-log metadata by planId → jobs, state, stats (tested in parse.test.ts)
-│   ├── remote-script.ts    # Read-only python3 snapshot script piped to the VM over `ssh … python3 -`
+│   ├── fleet-plan.ts       # Pure: VM/size/label/scope validation, nextRunnerName, hosted-label warning, runner release + SHA parsing, first-boot bootstrap script (Docker + Node + pm2 + runner under pm2), several runners per VM: `groupRunners` / `vmOfRunner` / `runnerNumber` (runner `<vm>` or `<vm>-<n>` belongs to that VM; exact name, else longest VM name), `nextRunnerNames`, `planRunnerCount` (removes offline, then idle, highest number first; never busy), `addRunnerScript` (root bash: `~/runners/<name>`, cached SHA-checked tarball, config.sh, pm2 start + save + startup) and `removeRunnerScript` (root python: finds the folder by `.runner` agentName, refuses while a Worker runs, stops systemd unit / pm2 app / bare listener, deletes the folder), orphan registrations (tested in fleet-plan.test.ts, including `bash -n` / Python parse of every remote script)
+│   ├── fleet.ts            # Server-only: runner VMs in the template VM's resource group joined to GitHub runners; create (copy template VM, attach the template NIC's NSG so one SSH allowlist covers every runner — `--nsg ""` when the template has none and the subnet NSG governs; failure cleanup never deletes that shared NSG; cloud-init registration, Entra login + VM Admin Login role, wait for online) and kill (deregister, delete VM/NIC/IP/disks/unused NSG) as background operations on globalThis; per-VM runner operations `addRunners` / `removeRunners` / `setRunnerCount` (background, one SSH call per runner via `runRootScript`, added runners wait up to 3 min to show online) and `setRunnerLabels` (sync, `PUT /{scope}/actions/runners/{id}/labels`); VM capacity from `az vm list-sizes` (cached 24h per region; `list-skus` takes ~80s); kill deregisters every runner on the VM
+│   ├── parse.ts            # Pure: pairs Runner-log events with Worker-log metadata by planId → jobs per runner folder, then merges every runner on the VM (state = busy if any busy, idle if any listener, else offline; `vmState`), stats (tested in parse.test.ts)
+│   ├── remote-script.ts    # Read-only python3 snapshot script piped to the VM over `ssh … python3 -`: every runner folder (`~/actions-runner`, `~/runners/*` with a `.runner`), processes matched to a folder by `/proc/<pid>/exe` or args, supervisor = pm2 app (by cwd/exec path) or systemd unit (`.service`), CPUs
 │   ├── exec.ts             # Server-only: `run()` — execFile without a shell, last stderr line as the error
-│   ├── ssh.ts              # Server-only: `az ssh config` mints Entra ID cert (reused ~45 min), plain `ssh -F` + `sudo -u <runner user>`, 4s shared cache (`clearRunnerCache`)
+│   ├── ssh.ts              # Server-only: `az ssh config` mints Entra ID cert (reused ~45 min), plain `ssh -F` + `sudo -u <runner user>`, 4s shared cache (`clearRunnerCache`); `runRootScript(host, bash|python3, script)` runs a root script (`sudo -n bash -s` / `sudo -n python3 -`) with the script on stdin, same per-host cert
 │   ├── ssh-access.ts       # Pure: NSG evaluation for TCP 22 (priority order, subnet + NIC NSGs, wildcard vs allowlist), managed-rule changes; closed = Deny `Internet` (tested in ssh-access.test.ts)
 │   └── nsg.ts              # Server-only: shared `az()` helper + `azHint`; host → public IP → NIC → subnet/NSG discovery via `az` (cached per host), your public IPv4 (checkip.amazonaws.com / api.ipify.org), allow-my-IP / remove / close on the port-22 rule
 ├── lib/costs/
 │   ├── types.ts            # Client-safe CostsSnapshot / ProviderCost (ok | unconfigured | error; spend before credits + separate `credits`) / CostPeriod DTOs, PROVIDER_LABEL
 │   ├── rollup.ts           # Pure: costPeriod (UTC last month + MTD), projectMonthEnd, rollup (credits kept apart), aws/azure/gcp row parsers, dedupeAccounts, guarded BigQuery SQL (tested in rollup.test.ts)
+│   ├── what-if.ts          # Pure: simulateCuts(snapshot, cuts keyed `provider:service`, 0–100%) → per-service and per-currency savings (this month from remaining days, monthly run rate, ×12 yearly) for the /costs What-if card (tested in what-if.test.ts)
 │   └── cli.ts              # Server-only: `aws ce get-cost-and-usage` per local AWS profile, `az rest` Cost Management query per enabled subscription, `bq query` on GCP billing export; 1h in-process cache (60s when a provider errored)
 ├── lib/vpc/                # Client-safe, pure (unit-tested: *.test.ts)
 │   ├── types.ts            # VpcDetail + subnet/RT/SG/NACL/ENI/peering/load balancer/service DTOs, VpcCoverage, VpcFinding, VpcViewId
@@ -105,6 +108,7 @@ Target: single operator managing secrets, Amplify env configuration, access find
 │   ├── routing.ts          # classifyTier (public/private/isolated), resolveRoute (longest prefix, link-local), describeTarget
 │   ├── eni.ts              # classifyEni — owning service from ENI type/description (ALB/NLB, RDS, Lambda, ECS…)
 │   ├── review.ts           # reviewVpc design/hygiene findings (incl. LB/RDS/ECS/cache/Lambda), scoreOf (per-rule diminishing), gradeOf, worldRisk
+│   ├── traffic.ts          # Traffic tester: trafficEndpoints (testable resources + per-subnet IPs) and testTraffic — source SG out → source NACL out → route → dest NACL in → dest SG in → reply path (NACL ephemeral 1024–65535), with verdict + suggested fix / AWS CLI command
 │   ├── resources.ts        # buildResourceRows (real services first; ENI guesses only when a service API was unreadable), rowsToCsv, KIND_LABEL, lbHealth
 │   ├── planner.ts          # buildCells (≤256-cell address map), suggestLayout (tier × AZ first-fit)
 │   ├── links.ts            # consoleUrl deep links into the AWS console
@@ -127,15 +131,17 @@ Target: single operator managing secrets, Amplify env configuration, access find
 │   │   ├── workflow-dispatch-form.tsx # Ref + dynamic inputs; fetches GET …/dispatch-schema
 │   │   ├── use-run-mutations.ts # Hook: rerun/rerunFailed/cancel with optimistic updates and error handling
 │   │   ├── workflow-badge-image.tsx # Workflow status SVG from badge_url; https guard + onError hide
-│   │   └── workflow-drawer.tsx  # Slide-over: overview (stats, last run, badge), runs (event/conclusion, re-run failed), YAML; Actions URL + file URL; collapsible dispatch w/ feedback
+│   │   ├── trigger-tester.tsx   # Drawer "Triggers" tab: would this workflow run for event + branch/tag + changed files, plus next scheduled runs
+│   │   └── workflow-drawer.tsx  # Slide-over: overview (stats, last run, badge), runs (event/conclusion, re-run failed), triggers, YAML; Actions URL + file URL; collapsible dispatch w/ feedback
 │   ├── vpc/
 │   │   ├── vpc-provider.tsx    # VpcProvider/useVpcs: one fetch shared by list + detail (layout-scoped), stale-guarded, focus revalidate, re-polls while `pending`
 │   │   ├── vpc-list.tsx        # /vpc: totals, overlap banner, VPC cards with health ring + mini tier×AZ map
 │   │   ├── vpc-detail.tsx      # /vpc/[vpcId]: header, stats, ?view= tabs (9), breadcrumbs, shortcuts (1–9, /, r, ?, Esc), ?res= drawer
 │   │   ├── lb-view.tsx         # Load balancers: listener → rule → target group → target health tracing
-│   │   ├── resource-drawer.tsx # Slide-over details for any resource row; links to topology/security/LB views
+│   │   ├── resource-drawer.tsx # Slide-over details for any resource row; links to topology/security/LB views; "Test traffic" opens the traffic tester aimed at it
 │   │   ├── topology-view.tsx   # Tier × AZ matrix, IGW flow line, gap cells, related-RT ring + inspector.tsx side panel
-│   │   ├── resources-view.tsx / subnets-view.tsx / routing-view.tsx (route tester) / security-view.tsx
+│   │   ├── resources-view.tsx / subnets-view.tsx / routing-view.tsx (route tester) / security-view.tsx (traffic tester on top)
+│   │   ├── traffic-tester.tsx  # "Can A reach B on port X?" step chain over lib/vpc/traffic.ts; swap, port presets from listeners/endpoints, copyable fix
 │   │   ├── connectivity-view.tsx / planner-view.tsx (address map, free blocks, CIDR check, layout) / review-view.tsx
 │   │   └── health-ring.tsx, refresh-control.tsx, ui.tsx (Chip, CopyId, CountUp, UtilBar, ConsoleLink…)
 │   ├── amplify/
@@ -144,7 +150,10 @@ Target: single operator managing secrets, Amplify env configuration, access find
 │   ├── fly/
 │   │   └── fly-secrets-bulk-panel.tsx # Key–value / JSON / .env bulk set panel (reuses amplify-env-map + secret-value-format parsers)
 │   ├── iam/
-│   │   └── overwrite-copy-dialog.tsx # Overwrite checkbox when target entity exists
+│   │   ├── overwrite-copy-dialog.tsx # Overwrite checkbox when target entity exists
+│   │   └── mfa-tester.tsx      # Enforce MFA "Try it" card: action × sign-in method → which FlightdeckEnforceMFA statement decides (lib/iam/mfa-simulate.ts)
+│   ├── costs/
+│   │   └── what-if.tsx         # /costs "What if you cut back?" card: per-service cut sliders, live month-end / monthly / yearly savings
 │   ├── secrets/
 │   │   ├── bulk-edit-modal.tsx
 │   │   └── secret-value-editor.tsx
@@ -159,7 +168,7 @@ Target: single operator managing secrets, Amplify env configuration, access find
 │   ├── iam/page.tsx        # IAM module sub-dashboard (links to utilities)
 │   ├── iam/cross-account-copy/page.tsx # Search + copy UI
 │   ├── iam/create-user/page.tsx
-│   ├── iam/enforce-mfa/page.tsx # MFA status table, filters, select users / "Enforce on all users", confirm with access-key impact, per-user results
+│   ├── iam/enforce-mfa/page.tsx # MFA status table, filters, select users / "Enforce on all users", confirm with access-key impact, per-user results; MFA policy tester card
 │   ├── amplify/page.tsx           # List Amplify apps
 │   ├── amplify/search/page.tsx    # Env variable search across apps/branches
 │   ├── amplify/[appId]/page.tsx  # App detail + per-branch env editing
@@ -168,12 +177,12 @@ Target: single operator managing secrets, Amplify env configuration, access find
 │   ├── vpc/layout.tsx             # Mounts VpcProvider so list ↔ detail navigation is instant
 │   ├── vpc/page.tsx               # VPC list
 │   ├── vpc/[vpcId]/page.tsx       # VPC detail (multi-view via ?view=)
-│   ├── costs/page.tsx             # Cloud spend: MTD / projected / last-month totals, per-cloud cards with share meter, top services across clouds
+│   ├── costs/page.tsx             # Cloud spend: MTD / projected / last-month totals, per-cloud cards with share meter, What-if savings card, top services across clouds
 │   ├── github/
 │   │   ├── page.tsx            # Actions summary dashboard: stat ribbon (in-progress/queued/24h-success/24h-failed), active runs, recent failures, health bars; j/k/1/2 keyboard nav
 │   │   ├── runs/page.tsx       # All-runs card grid: filterable (status/repo/workflow/branch), URL-synced, 2D arrow-key nav, dispatch trigger
 │   │   ├── workflows/page.tsx  # Workflow grid: badge, single Run popover (useSingletonPopoverDismiss), WorkflowDispatchForm; last run cross-ref; drawer on card
-│   │   ├── runner/page.tsx     # Azure VM self-hosted runner. Header shows live state on every tab; tabs in `?tab=` (status default, jobs, vms, ssh), all panels stay mounted (hidden) so drafts and polling survive switches. Status = live card, VM stats, 5 recent jobs; Jobs = full history from runner _diag logs with result filter, each row shows the runner/VM it ran on (`RunnerJob.runner`, from the snapshot's runner name; only the Settings VM's logs are read); VMs = components/github/runner-fleet.tsx (create / kill whole Azure VMs, typed-name kill confirm, orphan registrations, operation log; `onSummary` feeds the tab badge); SSH access = components/github/runner-ssh-access.tsx (NSG allowlist, which VMs it applies to, one copyable `az ssh vm` command per covered VM, no in-app shell; `onAccess` feeds the badge and pauses polling). Smart polling (8s busy / 15s idle, paused when hidden or when the NSG blocks your IP)
+│   │   ├── runner/page.tsx     # Azure VM self-hosted runner. Header shows live state on every tab; tabs in `?tab=` (status default, jobs, vms, ssh), all panels stay mounted (hidden) so drafts and polling survive switches. Status = live card, VM stats, 5 recent jobs; Jobs = full history from runner _diag logs with result filter, each row shows the runner/VM it ran on (`RunnerJob.runner`, from the snapshot's runner name). A VM picker in the header (Status and Jobs tabs, shown when the fleet has 2+ VMs) sets `?vm=<name>`; no param = the Settings VM. Snapshots and errors are tagged with their VM so a late reply for the previous VM is dropped; VMs = components/github/runner-fleet.tsx (create / kill whole Azure VMs, typed-name kill confirm, orphan registrations, operation log; `onSummary` feeds the tab badge; `sshBlocked` disables changes made over SSH) with components/github/runner-vm-runners.tsx under each VM (its runners with status and labels, Edit labels with "apply to all on this VM", inline Remove confirm, Add runner / Change count form with a preview of the names added or removed) and shared styles in components/github/runner-ui.tsx; the Status card lists every runner on the VM (state, current job, supervisor, version, uptime); SSH access = components/github/runner-ssh-access.tsx (NSG allowlist, which VMs it applies to, one copyable `az ssh vm` command per covered VM, no in-app shell; `onAccess` feeds the badge and pauses polling). Smart polling (8s busy / 15s idle, paused when hidden or when the NSG blocks your IP)
 │   │   └── secrets/page.tsx    # Secrets hub: inventory dashboard, filters, repo drawer, drift audit, bulk edit
 │   ├── fly/
 │   │   ├── overview/page.tsx   # Fly app health grid: machines, regions, checks, deploy time; links to secrets and Fly dashboard
@@ -214,6 +223,7 @@ Target: single operator managing secrets, Amplify env configuration, access find
 - **Light theme**
 - **AWS SDK v3** in `lib/aws/*`
 - **Route handlers**: Next.js 16 App Router, `dynamic = 'force-dynamic'` where needed
+- **Testers ("what-if" tools)**: modelled on the VPC route tester. The decision logic is a pure, unit-tested function in `lib/` that evaluates the real loaded config (never a copy) and returns steps + a plain-English verdict; the client component shows inputs + presets, a step chain (tone per step, `.vpc-flow` arrows, steps after a block dimmed), the verdict, and a `<details>` list of every rule considered. No extra API calls, no writes. Current testers: route (VPC Routing), traffic (VPC Security), workflow triggers (GitHub drawer), MFA policy (Enforce MFA), cost what-if (/costs).
 
 ## Dependencies
 
@@ -266,10 +276,10 @@ Target: single operator managing secrets, Amplify env configuration, access find
 | GET | `/api/github/actions/workflows/list?repo=` | Fast workflow list: capped repos, parallel, timeouts; card grid fields only |
 | GET | `/api/github/actions/workflows/detail?repo=&workflowId=` | Full workflow detail: metadata + 15 recent runs + YAML file content (parallel) |
 | GET | `/api/github/actions/workflows/dispatch-schema?repo=&workflowId=` | Parses workflow YAML for `workflow_dispatch.inputs`; returns `suggestedRef` (default branch) |
-| GET | `/api/github/runner` | Azure VM runner snapshot read over SSH: `{ snapshot }` (state, supervisor, VM stats, current job, job history) or `{ error }` with 502 |
+| GET | `/api/github/runner` | Azure VM runner snapshot read over SSH: `{ snapshot }` (state, supervisor, VM stats, current job, job history) or `{ error }` with 502. `?vm=<name>` reads that fleet VM instead of the Settings VM: the server looks up its public IP from Azure (`getVmSnapshot` in `lib/runner/fleet.ts`, cached 5 min), the browser never sends a host. SSH config, cert and snapshot cache are kept per host (`lib/runner/ssh.ts`) |
 | GET/PUT | `/api/github/runner/config` | Runner VM host/user: GET returns `{ config }` (saved overrides, effective values + source); PUT `{ host?, user?, scope? }` saves to `~/.flightdeck/runner-vm.json` (empty = remove override). PUT requires same-origin `application/json` (else 403) because the host decides where Flightdeck SSHes with your Entra identity |
 | GET/POST | `/api/github/runner/access` | SSH (port 22) allowlist on the runner VM's NSG: GET returns `{ access }` (openToInternet, your public IP + whether it can connect, managed rule, allowed sources, `connect` = configured VM + every VM whose NIC shares the NSG with its `az ssh vm` command, `subnets` the NSG is attached to); POST `{ action: "allow-my-ip" }` (server looks up the IP itself), `{ action: "remove", source }` or `{ action: "close" }` (Deny `Internet`). POST requires same-origin JSON (`lib/same-origin.ts`) |
-| GET/POST | `/api/github/runner/fleet` | Runner VMs: GET `{ fleet }` (VMs in the template VM's resource group + GitHub runner status, orphan registrations, create defaults, operations); `?only=operations` returns just `{ operations }`. POST `{ action: "create", input: { name, size, labels } }` or `{ action: "kill", vm, confirm }` (confirm = vm) start a background operation and return `{ operation }`; `{ action: "remove-registration", runnerId }` deletes a GitHub registration with no VM. Same-origin JSON only |
+| GET/POST | `/api/github/runner/fleet` | Runner VMs: GET `{ fleet }` (VMs in the template VM's resource group + GitHub runner status, orphan registrations, create defaults, operations); `?only=operations` returns just `{ operations }`. POST `{ action: "create", input: { name, size, labels } }` or `{ action: "kill", vm, confirm }` (confirm = vm) start a background operation and return `{ operation }`; `{ action: "remove-registration", runnerId }` deletes a GitHub registration with no VM. Same-origin JSON only. Runners on a VM: `{ action: "add-runners" | "set-runner-count", vm, count, labels }` and `{ action: "remove-runners", vm, runnerIds }` return `{ operation }`; `{ action: "set-labels", runnerIds, labels }` returns `{ failed }` (runners GitHub refused) |
 | GET | `/api/github/secrets/index` | Cached secrets/variables inventory across repos (Postgres TTL or in-memory) |
 | POST | `/api/github/secrets/index` | Force refresh inventory scan |
 | GET | `/api/github/secrets/search` | Filter inventory (`q`, `owner`, `scope`, `platform`, `kind`, `repo`, `environment`) |
@@ -298,6 +308,7 @@ Target: single operator managing secrets, Amplify env configuration, access find
 - **Azure**: `az rest` POST to `Microsoft.CostManagement/query` (ActualCost, Monthly, grouped by ServiceName) for every enabled subscription in `az account list`. Sends `ClientType: flightdeck` because the default az client-type quota is shared and usually returns 429. Partial failures surface as a card `warning`.
 - **GCP**: no CLI reports spend, so it reads the Cloud Billing BigQuery export with `bq query` (`cost` and `credits` by `invoice.month`, `cost_type != 'tax'`; credits include sustained/committed-use discounts). Needs `GCP_BILLING_EXPORT=project.dataset` (queries `gcp_billing_export_v1_*`, so every billing account exported there is summed; `project.dataset.table` pins one) and the Google Cloud SDK on the server's PATH; otherwise, or until Google writes the first export table, the card shows `Not set up`.
 - Totals sum per currency and only over loaded providers; a banner says which clouds are missing. Projection is straight-line (MTD / days elapsed × days in month, UTC).
+- **What-if card**: a cut applies from tomorrow (today is already in MTD), so this month's saving = (projected − MTD) × pct; per month = projected × pct; per year = 12 × that. Never sums across currencies; credits left out. Estimates only.
 
 ## Access Analyzer & CloudTrail
 
@@ -343,7 +354,7 @@ Target: single operator managing secrets, Amplify env configuration, access find
 ## VPC UI
 
 - **Read-only.** No AWS writes anywhere in the VPC module (no PATCH route, no Modify*/CreateTags calls).
-- `/vpc` lists VPCs; `/vpc/[vpcId]?view=topology|resources|load-balancers|subnets|routing|security|connectivity|planner|review`. Extra params: `select` (topology subnet), `subnet` (resources filter), `from` (route tester source), `focus` (security group), `lb` (expanded load balancer ARN), `res` (details drawer, any view).
+- `/vpc` lists VPCs; `/vpc/[vpcId]?view=topology|resources|load-balancers|subnets|routing|security|connectivity|planner|review`. Extra params: `select` (topology subnet), `subnet` (resources filter), `from` (route tester source), `focus` (security group), `to` (traffic tester destination, from the drawer's "Test traffic"), `lb` (expanded load balancer ARN), `res` (details drawer, any view).
 - **Breadcrumbs**: pages can override the top-bar breadcrumb with `useBreadcrumbs([...])` from [`lib/nav/breadcrumb-context.tsx`](lib/nav/breadcrumb-context.tsx) (provider in `Shell`); items with `href` render as links. VPC detail uses `VPC / <name> / <view>`.
 - **Tiers**: public = default route to `igw-*`; private = default route elsewhere (NAT, TGW…); isolated = no default route. Effective route table = explicit association else main.
 - **Services**: ELBv2, RDS (also DocumentDB/Neptune instances), Lambda, ElastiCache and ECS come from their own APIs; `coverage` says which answered. When one is unreadable, its ENI-derived rows appear marked "inferred". Lambda is cached in-process (10 min SWR) because `ListFunctions` pages 50 at a time; a cold miss returns `pending` and the provider re-polls after 6 s.
@@ -364,8 +375,8 @@ Target: single operator managing secrets, Amplify env configuration, access find
 
 ## Azure runner page
 
-- `/github/runner` (nav: GitHub → Runner) shows the self-hosted runner `github-runner-001` (enterprise `gushwork-ai`) on the Azure VM. Runner listener runs under **pm2** (`run-sh`), not systemd — the `actions.runner.*` unit is installed but inactive.
-- One SSH call per refresh runs [`remote-script.ts`](lib/runner/remote-script.ts) (python3, read-only): `ps` for `Runner.Listener` / `Runner.Worker` (worker present = busy), `pm2 jlist`, `/proc`, `~/actions-runner/_diag/Runner_*.log` event lines (`Running job` / `completed with result`) and each `Worker_*.log` job message (`github` context → repo, workflow, run id, event, ref, actor). [`parse.ts`](lib/runner/parse.ts) joins them by plan id.
+- `/github/runner` (nav: GitHub → Runner) shows the self-hosted runners on the Azure VMs (enterprise `gushwork-ai`). As of 2026-12-15 the first runner on github-runner-001 and cronjob-runner-001 runs as the systemd unit `actions.runner.enterprises-gushwork-ai.<vm>.service` from `~/actions-runner` (github-runner-001 has pm2 and Node 18 installed but no pm2 apps). Runners Flightdeck adds go in `~/runners/<vm>-<n>` and run under **pm2** (`pm2 start run.sh`, `pm2 save`, `pm2 startup` unit `pm2-<user>`) so they restart after a crash or reboot; new VMs from Flightdeck also run their first runner under pm2. Runners on one VM share its Linux user, CPU, memory, disk and Docker daemon.
+- One SSH call per refresh runs [`remote-script.ts`](lib/runner/remote-script.ts) (python3, read-only), once per runner folder (`~/actions-runner`, `~/runners/*`): `ps` for that folder's `Runner.Listener` / `Runner.Worker` (worker present = busy), its pm2 app (`pm2 jlist`) or systemd unit (`.service`), `/proc`, `<folder>/_diag/Runner_*.log` event lines (`Running job` / `completed with result`) and each `Worker_*.log` job message (`github` context → repo, workflow, run id, event, ref, actor). [`parse.ts`](lib/runner/parse.ts) joins them by plan id.
 - History only covers what the runner still keeps in `_diag` (it prunes old logs) — the page shows the oldest retained job.
 - Config precedence: **Settings → Runner VM** (host/user saved server-side in `~/.flightdeck/runner-vm.json`, override dir with `FLIGHTDECK_CONFIG_DIR`) > `RUNNER_VM_HOST` / `RUNNER_VM_USER` in env or gitignored `.env.azure` (read from the process cwd — Next does not auto-load it) > user default `azureuser`. Host has no default. Host/user are regex-validated before reaching az/ssh argv and the remote `sudo` command. Settings has a "Save & test connection" button (`components/settings/runner-vm-settings.tsx`).
 - Auth is Entra ID via Azure CLI — no password. `az ssh config --ip <host>` mints a ~1h cert + key into a private temp dir (deleted on exit); it is reused for 45 min (or until an ssh failure / host change), so polls only pay for plain `ssh -F`. Login user is the `az login` identity; the snapshot script runs as `sudo -n -u <runner user> -H python3 -` (runner files and pm2 live under that user). Needs on the host: `az` logged in + `az extension add --name ssh`, and an `ssh` binary (neither is in the Docker image). Needs on the VM: system-assigned identity, `AADSSHLoginForLinux` extension, and the **Virtual Machine Administrator Login** role for the user (plain *User Login* has no sudo).

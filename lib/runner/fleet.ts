@@ -6,23 +6,32 @@ import { githubFetch, invalidateMemo, memoize } from "@/lib/github/client";
 import { connectionTarget, loadConfig } from "./config";
 import { run } from "./exec";
 import {
+  MAX_RUNNERS_PER_VM,
+  addRunnerScript,
   bootstrapScript,
   createInputErrors,
+  groupRunners,
+  labelErrors,
   nextRunnerName,
-  orphanRunners,
+  nextRunnerNames,
   parseRunnerRelease,
+  planRunnerCount,
   registrationUrl,
+  removeRunnerScript,
   scopeFromRunnerUrl,
+  type RemoveRunnerResult,
 } from "./fleet-plan";
 import { az, discover, forgetTarget, type Target } from "./nsg";
-import { clearRunnerCache, knownRunnerUrl } from "./ssh";
+import { clearRunnerCache, getRunnerSnapshot, knownRunnerUrl, runRootScript } from "./ssh";
 import type {
   CreateRunnerVmInput,
   GhRunnerInfo,
   RunnerFleet,
   RunnerOperation,
   RunnerOperationKind,
+  RunnerSnapshot,
   RunnerVm,
+  SetLabelsResult,
 } from "./types";
 
 const VM_TIMEOUT_MS = 20 * 60_000;
@@ -30,7 +39,17 @@ const ONLINE_TIMEOUT_MS = 20 * 60_000;
 const ONLINE_POLL_MS = 15_000;
 const FLEET_TTL_MS = 5_000;
 const TEMPLATE_TTL_MS = 5 * 60_000;
+/** A VM's public IP rarely changes; looked up again after an SSH failure or any create/kill. */
+const HOST_TTL_MS = 5 * 60_000;
 const MAX_OPERATIONS = 20;
+/** VM sizes per region barely change. */
+const SIZES_TTL_MS = 24 * 3600_000;
+/** An added runner usually shows online in GitHub within 30 seconds of starting. */
+const ADDED_ONLINE_TIMEOUT_MS = 3 * 60_000;
+const ADDED_ONLINE_POLL_MS = 10_000;
+/** Covers downloading the runner tarball (about 200 MB) and, on a VM without pm2, installing Node and pm2. */
+const ADD_SCRIPT_TIMEOUT_MS = 15 * 60_000;
+const REMOVE_SCRIPT_TIMEOUT_MS = 3 * 60_000;
 const TAGS = ["managed-by=flightdeck", "role=github-runner"];
 
 interface AzVm {
@@ -72,11 +91,25 @@ export function listOperations(): RunnerOperation[] {
   return operations.slice().reverse();
 }
 
-function startOperation(kind: RunnerOperationKind, vm: string, work: (log: (text: string) => void) => Promise<void>) {
-  if (operations.some((o) => o.status === "running" && o.vm === vm)) {
-    throw new Error(`${vm} already has a ${kind} in progress.`);
-  }
-  const op: RunnerOperation = { id: randomUUID(), kind, vm, status: "running", startedAt: now(), finishedAt: null, steps: [], error: null };
+function startOperation(
+  kind: RunnerOperationKind,
+  vm: string,
+  summary: string,
+  work: (log: (text: string) => void) => Promise<void>,
+) {
+  const busy = operations.find((o) => o.status === "running" && o.vm === vm);
+  if (busy) throw new Error(`${vm} already has an operation in progress (${busy.summary}).`);
+  const op: RunnerOperation = {
+    id: randomUUID(),
+    kind,
+    vm,
+    summary,
+    status: "running",
+    startedAt: now(),
+    finishedAt: null,
+    steps: [],
+    error: null,
+  };
   operations.push(op);
   operations.splice(0, Math.max(0, operations.length - MAX_OPERATIONS));
   const log = (text: string) => op.steps.push({ at: now(), text });
@@ -117,17 +150,34 @@ function templateVm(vm: { name: string; resourceGroup: string }): Promise<AzVm> 
   );
 }
 
+type ApiRunner = { id: number; name: string; status: string; busy: boolean; labels: { name: string; type: string }[] };
+
 async function githubRunners(scope: string): Promise<GhRunnerInfo[]> {
-  const res = await githubFetch<{
-    runners: { id: number; name: string; status: string; busy: boolean; labels: { name: string; type: string }[] }[];
-  }>(`/${scope}/actions/runners?per_page=100`);
-  return res.runners.map((r) => ({
+  const all: ApiRunner[] = [];
+  for (let page = 1; page <= 20; page++) {
+    const res = await githubFetch<{ total_count: number; runners: ApiRunner[] }>(`/${scope}/actions/runners?per_page=100&page=${page}`);
+    all.push(...res.runners);
+    if (res.runners.length < 100 || all.length >= res.total_count) break;
+  }
+  return all.map((r) => ({
     id: r.id,
     name: r.name,
     status: r.status === "online" ? "online" : "offline",
     busy: r.busy,
     labels: r.labels.filter((l) => l.type === "custom").map((l) => l.name),
   }));
+}
+
+/** vCPUs and memory of each VM size in a region. `az vm list-skus` has the same numbers but takes about 80s. */
+function sizesIn(location: string): Promise<Map<string, { vcpus: number; memoryGb: number }>> {
+  return memoize(`runner-sizes:${location}`, SIZES_TTL_MS, async () => {
+    const sizes = await az<{ name: string; numberOfCores: number; memoryInMB: number }[]>(["vm", "list-sizes", "--location", location]);
+    return new Map(sizes.map((z) => [z.name.toLowerCase(), { vcpus: z.numberOfCores, memoryGb: Math.round(z.memoryInMB / 1024) }]));
+  });
+}
+
+function archOf(vm: AzVm): "x64" | "arm64" {
+  return /arm64/i.test(vm.storageProfile.imageReference?.sku ?? "") ? "arm64" : "x64";
 }
 
 function imageOf(vm: AzVm): string | null {
@@ -153,6 +203,12 @@ async function buildFleet(): Promise<Omit<RunnerFleet, "operations">> {
         }),
   ]);
   const byName = new Map(gh.runners.map((r) => [r.name.toLowerCase(), r]));
+  const { byVm, orphans } = groupRunners(vms, gh.runners);
+  const sizes = new Map(
+    await Promise.all(
+      [...new Set(vms.map((v) => v.location))].map(async (loc) => [loc, await sizesIn(loc).catch(() => null)] as const),
+    ),
+  );
   const rows: RunnerVm[] = vms
     .map((v) => ({
       id: v.id,
@@ -165,7 +221,8 @@ async function buildFleet(): Promise<Omit<RunnerFleet, "operations">> {
       createdAt: v.timeCreated ?? null,
       createdByFlightdeck: v.tags?.["managed-by"] === "flightdeck",
       isConfigured: v.name.toLowerCase() === vm.name.toLowerCase(),
-      runner: byName.get(v.name.toLowerCase()) ?? null,
+      runners: byVm.get(v.name.toLowerCase()) ?? [],
+      capacity: sizes.get(v.location)?.get(v.hardwareProfile.vmSize.toLowerCase()) ?? null,
     }))
     .sort((a, b) => a.name.localeCompare(b.name));
   const taken = [...rows.map((r) => r.name), ...gh.runners.map((r) => r.name)];
@@ -183,7 +240,7 @@ async function buildFleet(): Promise<Omit<RunnerFleet, "operations">> {
       sshNsg: t.nicNsgId?.split("/").at(-1) ?? null,
     },
     vms: rows,
-    orphans: orphanRunners(rows, gh.runners),
+    orphans,
     defaults: {
       name: nextRunnerName(template.name, taken),
       size: template.hardwareProfile.vmSize,
@@ -194,6 +251,34 @@ async function buildFleet(): Promise<Omit<RunnerFleet, "operations">> {
 
 export async function getFleet(): Promise<RunnerFleet> {
   return { ...(await memoize("runner-fleet", FLEET_TTL_MS, buildFleet)), operations: listOperations() };
+}
+
+const hostKey = (name: string) => `runner-fleet-host:${name.toLowerCase()}`;
+
+/** A fleet VM's public IP, looked up in Azure; the browser never sends a host. */
+function vmHost(name: string): Promise<string> {
+  // The "runner-fleet" prefix means every operation drops this lookup too.
+  return memoize(hostKey(name), HOST_TTL_MS, async () => {
+    const fleet = await getFleet();
+    const vm = fleet.vms.find((v) => v.name.toLowerCase() === name.toLowerCase());
+    if (!vm) throw new Error(`No VM named ${name} in ${fleet.resourceGroup}.`);
+    if (!vm.publicIp) {
+      const state = vm.powerState ? ` (${vm.powerState.replace(/^VM /, "")})` : "";
+      throw new Error(`${vm.name} has no public IP${state}, so Flightdeck cannot reach it over SSH.`);
+    }
+    return vm.publicIp;
+  });
+}
+
+/** Status and jobs of a fleet VM, by name. */
+export async function getVmSnapshot(name: string): Promise<RunnerSnapshot> {
+  const host = await vmHost(name);
+  try {
+    return await getRunnerSnapshot(host);
+  } catch (err) {
+    invalidateMemo(hostKey(name));
+    throw err;
+  }
 }
 
 // ─── Create ───────────────────────────────────────────────────────────────────
@@ -357,17 +442,17 @@ export async function createRunnerVm(input: CreateRunnerVmInput): Promise<Runner
     image,
     runnerUser,
   };
-  return startOperation("create", input.name, (log) => provision(plan, log));
+  return startOperation("create", input.name, `Create ${input.name}`, (log) => provision(plan, log));
 }
 
 // ─── Kill ─────────────────────────────────────────────────────────────────────
 
 async function destroy(row: RunnerVm, scope: string | null, log: (text: string) => void): Promise<void> {
   if (!scope) log("GitHub scope unknown, so any runner registration for this VM was left in place.");
-  else if (!row.runner) log("No GitHub runner registered under this name.");
-  else {
-    log(`Removing runner ${row.runner.name} from GitHub`);
-    await githubFetch(`/${scope}/actions/runners/${row.runner.id}`, { method: "DELETE" });
+  else if (!row.runners.length) log("No GitHub runner registered for this VM.");
+  for (const runner of scope ? row.runners : []) {
+    log(`Removing runner ${runner.name} from GitHub`);
+    await githubFetch(`/${scope}/actions/runners/${runner.id}`, { method: "DELETE" });
   }
 
   const vm = await az<AzVm>(["vm", "show", "--ids", row.id]);
@@ -408,8 +493,11 @@ export async function killRunnerVm(name: string, confirm: string): Promise<Runne
   const fleet = await getFleet();
   const row = fleet.vms.find((v) => v.name === name);
   if (!row) throw new Error(`No VM named ${name} in ${fleet.resourceGroup}.`);
-  if (row.runner?.busy) throw new Error(`${name} is running a job. Wait for it to finish, then kill it.`);
-  return startOperation("kill", name, (log) => destroy(row, fleet.scope, log));
+  const busy = row.runners.filter((r) => r.busy);
+  if (busy.length) {
+    throw new Error(`${busy.map((r) => r.name).join(", ")} on ${name} ${busy.length === 1 ? "is" : "are"} running a job. Wait for it to finish, then kill the VM.`);
+  }
+  return startOperation("kill", name, `Kill ${name}`, (log) => destroy(row, fleet.scope, log));
 }
 
 /** Removes a GitHub registration that has no VM behind it. */
@@ -421,4 +509,141 @@ export async function removeRegistration(runnerId: number): Promise<void> {
   if (runner.busy) throw new Error(`${runner.name} is running a job.`);
   await githubFetch(`/${fleet.scope}/actions/runners/${runnerId}`, { method: "DELETE" });
   invalidateMemo("runner-fleet");
+}
+
+// ─── Runners on a VM ──────────────────────────────────────────────────────────
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/** A fresh fleet plus the VM, checked to be one Flightdeck can reach and register runners for. */
+async function vmForChange(name: string): Promise<{ fleet: RunnerFleet; row: RunnerVm; scope: string }> {
+  invalidateMemo("runner-fleet");
+  const fleet = await getFleet();
+  if (!fleet.scope || fleet.githubError) throw new Error(fleet.githubError ?? "GitHub scope unknown.");
+  const row = fleet.vms.find((v) => v.name === name);
+  if (!row) throw new Error(`No VM named ${name} in ${fleet.resourceGroup}.`);
+  if (row.powerState && row.powerState !== "VM running") throw new Error(`${name} is ${row.powerState.replace(/^VM /, "")}. Start it first.`);
+  if (!row.publicIp) throw new Error(`${name} has no public IP, so Flightdeck cannot reach it over SSH.`);
+  return { fleet, row, scope: fleet.scope };
+}
+
+async function waitForAdded(scope: string, name: string, user: string): Promise<void> {
+  const deadline = Date.now() + ADDED_ONLINE_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, ADDED_ONLINE_POLL_MS));
+    const runner = (await githubRunners(scope).catch(() => [])).find((r) => r.name.toLowerCase() === name.toLowerCase());
+    if (runner?.status === "online") return;
+  }
+  throw new Error(
+    `${name} did not come online within ${ADDED_ONLINE_TIMEOUT_MS / 60_000} minutes. SSH in and read /home/${user}/runners/${name}/_diag and \`pm2 logs ${name}\`.`,
+  );
+}
+
+function startAdd(fleet: RunnerFleet, row: RunnerVm, scope: string, count: number, labels: string[]): RunnerOperation {
+  if (!Number.isInteger(count) || count < 1) throw new Error("Add at least one runner.");
+  if (row.runners.length + count > MAX_RUNNERS_PER_VM) {
+    throw new Error(`${row.name} has ${plural(row.runners.length, "runner")}; at most ${MAX_RUNNERS_PER_VM} per VM.`);
+  }
+  const errors = labelErrors(labels);
+  if (errors.length) throw new Error(errors.join(" "));
+  const taken = [...fleet.vms.flatMap((v) => [v.name, ...v.runners.map((r) => r.name)]), ...fleet.orphans.map((r) => r.name)];
+  const names = nextRunnerNames(row.name, count, taken);
+  const user = loadConfig().user;
+
+  return startOperation("add-runners", row.name, `Add ${plural(count, "runner")} to ${row.name}`, async (log) => {
+    const host = await vmHost(row.name);
+    const arch = archOf(await az<AzVm>(["vm", "show", "--ids", row.id]));
+    log("Looking up the latest GitHub Actions runner release");
+    const release = parseRunnerRelease(await githubFetch("/repos/actions/runner/releases/latest"), arch);
+    for (const [i, name] of names.entries()) {
+      log(`Installing ${name} (${i + 1} of ${names.length}) under pm2${labels.length ? ` with labels ${labels.join(", ")}` : ""}`);
+      const { token } = await githubFetch<{ token: string }>(`/${scope}/actions/runners/registration-token`, { method: "POST" });
+      await runRootScript(
+        host,
+        "bash",
+        addRunnerScript({ user, name, release, arch, registrationUrl: registrationUrl(scope), token, labels }),
+        ADD_SCRIPT_TIMEOUT_MS,
+      );
+      log(`Waiting for ${name} to come online in GitHub`);
+      await waitForAdded(scope, name, user);
+      log(`${name} is online`);
+      invalidateMemo("runner-fleet");
+    }
+  });
+}
+
+function startRemove(row: RunnerVm, scope: string, runners: GhRunnerInfo[]): RunnerOperation {
+  if (!runners.length) throw new Error("Pick at least one runner to remove.");
+  const busy = runners.filter((r) => r.busy);
+  if (busy.length) throw new Error(`${busy.map((r) => r.name).join(", ")} ${busy.length === 1 ? "is" : "are"} running a job.`);
+  const user = loadConfig().user;
+  const summary =
+    runners.length === 1 ? `Remove ${runners[0].name} from ${row.name}` : `Remove ${plural(runners.length, "runner")} from ${row.name}`;
+
+  return startOperation("remove-runners", row.name, summary, async (log) => {
+    const host = await vmHost(row.name);
+    const skipped: string[] = [];
+    for (const runner of runners) {
+      log(`Removing ${runner.name}`);
+      const out = await runRootScript(host, "python3", removeRunnerScript({ user, name: runner.name }), REMOVE_SCRIPT_TIMEOUT_MS);
+      const result = JSON.parse(out.trim().split("\n").at(-1) ?? "{}") as RemoveRunnerResult;
+      if (result.result === "busy") {
+        log(`Skipped ${runner.name}: it picked up a job`);
+        skipped.push(runner.name);
+        continue;
+      }
+      if (result.result === "not-found") log(`No folder for ${runner.name} on ${row.name}; removing only its GitHub registration`);
+      for (const step of result.steps ?? []) log(step);
+      await githubFetch(`/${scope}/actions/runners/${runner.id}`, { method: "DELETE" });
+      log(`Removed ${runner.name} from GitHub`);
+      invalidateMemo("runner-fleet");
+    }
+    if (skipped.length) throw new Error(`Not removed because a job started on ${skipped.length === 1 ? "it" : "them"}: ${skipped.join(", ")}. Try again when idle.`);
+  });
+}
+
+/** Adds `count` runners to a VM in the background, each in `~/runners/<name>` under pm2. */
+export async function addRunners(vm: string, count: number, labels: string[]): Promise<RunnerOperation> {
+  const { fleet, row, scope } = await vmForChange(vm);
+  return startAdd(fleet, row, scope, count, labels);
+}
+
+/** Stops and deletes the given runners on a VM, then their GitHub registrations, in the background. */
+export async function removeRunners(vm: string, runnerIds: number[]): Promise<RunnerOperation> {
+  const { row, scope } = await vmForChange(vm);
+  const ids = new Set(runnerIds);
+  const runners = row.runners.filter((r) => ids.has(r.id));
+  if (runners.length !== ids.size) throw new Error(`Some of those runners are not on ${vm}. Refresh and try again.`);
+  return startRemove(row, scope, runners);
+}
+
+/** Adds or removes runners until the VM has `count`; removes offline, then idle runners, highest number first. */
+export async function setRunnerCount(vm: string, count: number, labels: string[]): Promise<RunnerOperation> {
+  const { fleet, row, scope } = await vmForChange(vm);
+  const plan = planRunnerCount(row.name, row.runners, count);
+  if (plan.kind === "error") throw new Error(plan.error);
+  if (plan.kind === "none") throw new Error(`${vm} already has ${plural(count, "runner")}.`);
+  return plan.kind === "add" ? startAdd(fleet, row, scope, plan.count, labels) : startRemove(row, scope, plan.runners);
+}
+
+/** Replaces the custom labels of each runner (GitHub API only; nothing changes on the VM). */
+export async function setRunnerLabels(runnerIds: number[], labels: string[]): Promise<SetLabelsResult> {
+  const errors = labelErrors(labels);
+  if (errors.length) throw new Error(errors.join(" "));
+  invalidateMemo("runner-fleet");
+  const fleet = await getFleet();
+  if (!fleet.scope || fleet.githubError) throw new Error(fleet.githubError ?? "GitHub scope unknown.");
+  const known = new Map(fleet.vms.flatMap((v) => v.runners).map((r) => [r.id, r]));
+  const runners = [...new Set(runnerIds)].map((id) => known.get(id));
+  if (!runners.length || runners.some((r) => !r)) throw new Error("Only runners on a fleet VM can be relabelled here. Refresh and try again.");
+  const failed: SetLabelsResult["failed"] = [];
+  for (const r of runners as GhRunnerInfo[]) {
+    try {
+      await githubFetch(`/${fleet.scope}/actions/runners/${r.id}/labels`, { method: "PUT", body: { labels } });
+    } catch (err) {
+      failed.push({ runnerId: r.id, name: r.name, error: message(err) });
+    }
+  }
+  invalidateMemo("runner-fleet");
+  return { failed };
 }

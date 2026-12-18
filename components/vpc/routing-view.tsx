@@ -4,9 +4,25 @@ import { useMemo, useState } from "react";
 import { cn } from "@/lib/utils";
 import { intToIp, ipToInt, parseCidr } from "@/lib/vpc/cidr";
 import { consoleUrl } from "@/lib/vpc/links";
-import { describeTarget, resolveRoute } from "@/lib/vpc/routing";
+import { classifyTier, describeTarget, resolveRoute } from "@/lib/vpc/routing";
 import type { VpcDetail } from "@/lib/vpc/types";
-import { Card, Chip, ConsoleLink, CopyId, EmptyState, SectionTitle, StateChip, focusRing, inputClass, mono } from "./ui";
+import {
+  Card,
+  Chip,
+  ConsoleLink,
+  CopyId,
+  EmptyState,
+  SectionTitle,
+  StateChip,
+  TierChip,
+  focusRing,
+  inputClass,
+  mono,
+  thCell,
+  theadRow,
+  tierTone,
+  type Tone,
+} from "./ui";
 
 interface Props {
   vpc: VpcDetail;
@@ -14,17 +30,29 @@ interface Props {
   initialFrom?: string;
 }
 
-function Step({ label, value, tone = "muted" }: { label: string; value: React.ReactNode; tone?: "success" | "accent" | "warn" | "danger" | "muted" }) {
-  const border = {
-    success: "border-(--success)/30 bg-(--success-muted)",
-    accent: "border-(--accent)/30 bg-(--accent-muted)",
-    warn: "border-(--warn)/30 bg-(--warn-muted)",
-    danger: "border-(--danger)/30 bg-(--danger-muted)",
-    muted: "border-(--border-hairline) bg-(--bg-field)",
-  }[tone];
+/** Tinted panel per tone; `muted` is a recessed grey so it still reads as a box on a white card. */
+const PANEL: Record<Tone, string> = {
+  success: "border-(--success)/30 bg-(--success-muted)",
+  accent: "border-(--accent)/30 bg-(--accent-muted)",
+  warn: "border-(--warn)/30 bg-(--warn-muted)",
+  danger: "border-(--danger)/30 bg-(--danger-muted)",
+  muted: "border-(--border) bg-(--bg-inset)",
+};
+
+const PANEL_TEXT: Record<Tone, string> = {
+  success: "text-(--success)",
+  accent: "text-(--accent)",
+  warn: "text-(--warn)",
+  danger: "text-(--danger)",
+  muted: "text-(--text-secondary)",
+};
+
+function Step({ label, value, tone = "muted" }: { label: string; value: React.ReactNode; tone?: Tone }) {
   return (
-    <div className={cn("vpc-pop min-w-0 rounded-xl border px-3 py-2", border)}>
-      <p className="text-[10px] font-medium uppercase tracking-wide text-(--text-muted)">{label}</p>
+    <div className={cn("vpc-pop min-w-0 rounded-xl border px-3 py-2", PANEL[tone])}>
+      <p className={cn("text-[10px] font-semibold uppercase tracking-wide", tone === "muted" ? "text-(--text-muted)" : PANEL_TEXT[tone])}>
+        {label}
+      </p>
       <p className={`mt-0.5 truncate text-xs text-(--text-primary) ${mono}`}>{value}</p>
     </div>
   );
@@ -55,7 +83,7 @@ export function RoutingView({ vpc, region, initialFrom }: Props) {
   ];
 
   let verdict = "";
-  let tone: "success" | "accent" | "warn" | "danger" | "muted" = "muted";
+  let tone: Tone = "muted";
   if (resolution?.linkLocal) {
     verdict = "Link-local address: handled by the instance's hypervisor (metadata, DNS, time sync). Route tables are not consulted.";
   } else if (resolution && !winner) {
@@ -155,10 +183,7 @@ export function RoutingView({ vpc, region, initialFrom }: Props) {
                     <Arrow />
                     <Step label="Outcome" value={winnerInfo?.label ?? (resolution.linkLocal ? "Handled locally" : "Dropped")} tone={tone} />
                   </div>
-                  <p className={cn("rounded-lg border px-3 py-2 text-xs", {
-                    "border-(--danger)/20 bg-(--danger-muted) text-(--danger)": tone === "danger",
-                    "border-(--border-hairline) bg-(--bg-field) text-(--text-secondary)": tone !== "danger",
-                  })}>
+                  <p className={cn("rounded-lg border px-3 py-2 text-xs font-medium", PANEL[tone], PANEL_TEXT[tone])}>
                     {verdict}
                   </p>
                   <details>
@@ -195,55 +220,80 @@ export function RoutingView({ vpc, region, initialFrom }: Props) {
       <div>
         <SectionTitle>Route tables ({vpc.routeTables.length})</SectionTitle>
         <div className="grid gap-4 lg:grid-cols-2">
-          {vpc.routeTables.map((rt) => (
-            <Card key={rt.id} className="space-y-3">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-semibold text-(--text-primary)">{rt.name || rt.id}</p>
-                  <CopyId value={rt.id} />
+          {vpc.routeTables.map((rt) => {
+            const { tier, egress } = classifyTier(rt.routes);
+            return (
+              <Card key={rt.id} className="overflow-hidden p-0">
+                <div className="space-y-3 p-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-semibold text-(--text-primary)">{rt.name || rt.id}</p>
+                      <CopyId value={rt.id} />
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {rt.main && <Chip tone="accent">Main</Chip>}
+                      <ConsoleLink href={consoleUrl(region, "route-table", rt.id)} label="" />
+                    </div>
+                  </div>
+                  <p className="flex flex-wrap items-center gap-1.5 text-xs text-(--text-secondary)">
+                    <TierChip tier={tier} />
+                    {egress ? (
+                      <span>
+                        Internet traffic leaves through the{" "}
+                        <span className="font-medium text-(--text-primary)">{describeTarget(egress).label}</span>
+                      </span>
+                    ) : (
+                      <span>No route to the internet</span>
+                    )}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="mr-1 text-[11px] font-medium text-(--text-muted)">Subnets</span>
+                    {rt.subnetIds.length === 0 ? (
+                      <span className="text-xs text-(--text-secondary)">
+                        {rt.main ? "Every subnet without its own association" : "None associated"}
+                      </span>
+                    ) : (
+                      rt.subnetIds.map((id) => {
+                        const sn = vpc.subnets.find((s) => s.id === id);
+                        return (
+                          <Chip key={id} tone={sn ? tierTone(sn.tier) : "muted"}>
+                            {sn?.name || id}
+                          </Chip>
+                        );
+                      })
+                    )}
+                  </div>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  {rt.main && <Chip tone="accent">Main</Chip>}
-                  <ConsoleLink href={consoleUrl(region, "route-table", rt.id)} label="" />
-                </div>
-              </div>
-              <div className="flex flex-wrap gap-1">
-                {rt.subnetIds.length === 0 ? (
-                  <span className="text-xs text-(--text-muted)">
-                    {rt.main ? "Applies to every subnet without its own association" : "Not associated with any subnet"}
-                  </span>
-                ) : (
-                  rt.subnetIds.map((id) => (
-                    <Chip key={id}>{vpc.subnets.find((s) => s.id === id)?.name || id}</Chip>
-                  ))
-                )}
-              </div>
-              <table className="w-full text-left text-[11px]">
-                <thead>
-                  <tr className="text-(--text-muted)">
-                    <th className="py-1 font-medium">Destination</th>
-                    <th className="py-1 font-medium">Target</th>
-                    <th className="py-1 font-medium">State</th>
-                  </tr>
-                </thead>
-                <tbody className={mono}>
-                  {rt.routes.map((r) => (
-                    <tr key={`${r.destination}-${r.target}`} className="border-t border-(--border-hairline)">
-                      <td className="py-1 text-(--text-secondary)">{r.destination}</td>
-                      <td className="py-1">
-                        <Chip tone={r.state === "blackhole" ? "danger" : describeTarget(r.target).tone} title={describeTarget(r.target).label}>
-                          {r.target}
-                        </Chip>
-                      </td>
-                      <td className="py-1">
-                        <StateChip state={r.state} />
-                      </td>
+                <table className="w-full text-left text-[11px]">
+                  <thead>
+                    <tr className={cn(theadRow, "border-t")}>
+                      <th className={cn(thCell, "pl-4")}>Destination</th>
+                      <th className={thCell}>Target</th>
+                      <th className={cn(thCell, "pr-4")}>State</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </Card>
-          ))}
+                  </thead>
+                  <tbody className={mono}>
+                    {rt.routes.map((r) => {
+                      const target = describeTarget(r.target);
+                      return (
+                        <tr key={`${r.destination}-${r.target}`} className="border-t border-(--border-hairline) first:border-t-0">
+                          <td className="py-1.5 pl-4 pr-3 text-(--text-primary)">{r.destination}</td>
+                          <td className="px-3 py-1.5">
+                            <Chip tone={r.state === "blackhole" ? "danger" : target.tone} title={target.label}>
+                              {r.target}
+                            </Chip>
+                          </td>
+                          <td className="py-1.5 pl-3 pr-4">
+                            <StateChip state={r.state} />
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </Card>
+            );
+          })}
         </div>
       </div>
     </div>

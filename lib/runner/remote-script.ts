@@ -1,18 +1,25 @@
 /**
- * Python 3 snapshot script run on the runner VM over `ssh … python3 -`.
- * Prints one JSON document (see `RawSnapshot` in `parse.ts`). Read-only: it only
- * reads /proc, `~/actions-runner/_diag/*.log`, `.runner`, and `ps` / `pm2 jlist` output.
+ * Python 3 snapshot script run on the runner VM over `ssh … python3 -`, as the runner user.
+ * Prints one JSON document (see `RawSnapshot` in `parse.ts`). Read-only: it only reads /proc, each runner
+ * folder's `.runner`, `.service` and `_diag/*.log`, and `ps` / `pm2 jlist` / `systemctl` output.
+ * Runner folders: `~/actions-runner` (the VM's first runner) and `~/runners/<name>` (added by Flightdeck).
  */
 export const REMOTE_SNAPSHOT_SCRIPT = String.raw`import glob, json, os, re, subprocess, sys, time
 
-ROOT = os.path.expanduser("~/actions-runner")
-DIAG = os.path.join(ROOT, "_diag")
+HOME = os.path.expanduser("~")
 TS = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)Z ")
 
 
 def sh(cmd):
     try:
         return subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return ""
+
+
+def cmd(args):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=10).stdout
     except Exception:
         return ""
 
@@ -25,27 +32,66 @@ def read(path):
         return ""
 
 
-def procs(pattern):
+def inside(path, d):
+    return bool(path) and (path == d or path.startswith(d + "/"))
+
+
+def processes():
+    out = []
     for line in sh("ps -eo pid=,etimes=,args=").splitlines():
         parts = line.split(None, 2)
-        if len(parts) == 3 and re.search(pattern, parts[2]) and "grep" not in parts[2]:
-            return {"pid": int(parts[0]), "elapsedSec": int(parts[1])}
+        if len(parts) != 3 or "grep" in parts[2]:
+            continue
+        try:
+            exe = os.path.realpath("/proc/%s/exe" % parts[0])
+        except OSError:
+            exe = ""
+        out.append({"pid": int(parts[0]), "elapsedSec": int(parts[1]), "args": parts[2], "exe": exe})
+    return out
+
+
+def proc_in(procs, d, pattern):
+    for p in procs:
+        if re.search(pattern, p["args"]) and (inside(p["exe"], d) or (d + "/") in p["args"]):
+            return {"pid": p["pid"], "elapsedSec": p["elapsedSec"]}
     return None
 
 
-def pm2_proc():
-    try:
-        for p in json.loads(sh("pm2 jlist 2>/dev/null")):
-            env = p.get("pm2_env", {})
+def pm2_apps():
+    # pm2 prints "[PM2] Spawning…" lines first when its daemon was not running.
+    for line in reversed(sh("pm2 jlist 2>/dev/null").splitlines()):
+        if line.startswith("[{") or line == "[]":
+            try:
+                return json.loads(line)
+            except ValueError:
+                pass
+    return []
+
+
+def pm2_for(apps, d):
+    for p in apps:
+        env = p.get("pm2_env", {})
+        if inside(env.get("pm_cwd"), d) or inside(env.get("pm_exec_path"), d):
             return {
+                "kind": "pm2",
                 "name": p.get("name"),
                 "status": env.get("status"),
                 "restarts": env.get("restart_time"),
-                "uptimeMs": int(time.time() * 1000) - env["pm_uptime"] if env.get("pm_uptime") else None,
             }
-    except Exception:
-        pass
     return None
+
+
+def systemd_for(d):
+    unit = read(os.path.join(d, ".service")).strip()
+    if not unit:
+        return None
+    restarts = cmd(["systemctl", "show", "-p", "NRestarts", "--value", unit]).strip()
+    return {
+        "kind": "systemd",
+        "name": unit,
+        "status": cmd(["systemctl", "is-active", unit]).strip() or None,
+        "restarts": int(restarts) if restarts.isdigit() else None,
+    }
 
 
 def worker_record(path):
@@ -88,41 +134,53 @@ def worker_record(path):
     return rec
 
 
-def runner_events():
+def runner_events(diag):
     keep = re.compile(r"Job request 0 for plan|Terminal\] WRITE LINE: .*(Running job|completed with result|Listening for Jobs)")
     out = []
-    for path in sorted(glob.glob(os.path.join(DIAG, "Runner_*.log"))):
+    for path in sorted(glob.glob(os.path.join(diag, "Runner_*.log"))):
         out += [l for l in read(path).splitlines() if keep.search(l)]
     return out[-3000:]
 
+
+def runner(d, procs, apps):
+    config = {}
+    try:
+        config = json.loads(read(os.path.join(d, ".runner")))
+    except ValueError:
+        pass
+    diag = os.path.join(d, "_diag")
+    return {
+        "dir": d,
+        "runnerName": config.get("agentName"),
+        "runnerUrl": config.get("gitHubUrl"),
+        "listener": proc_in(procs, d, r"Runner\.Listener run"),
+        "worker": proc_in(procs, d, r"Runner\.Worker"),
+        "supervisor": pm2_for(apps, d) or systemd_for(d),
+        "runnerEvents": runner_events(diag),
+        "workers": [worker_record(p) for p in sorted(glob.glob(os.path.join(diag, "Worker_*.log")))[-60:]],
+    }
+
+
+dirs = [d for d in [os.path.join(HOME, "actions-runner")] + sorted(glob.glob(os.path.join(HOME, "runners", "*")))
+        if os.path.isfile(os.path.join(d, ".runner"))]
+procs = processes()
+apps = pm2_apps()
 
 mem = {}
 for line in read("/proc/meminfo").splitlines():
     k, _, v = line.partition(":")
     mem[k] = int(v.split()[0]) * 1024 if v.split() else 0
 disk = os.statvfs("/")
-config = {}
-try:
-    config = json.loads(read(os.path.join(ROOT, ".runner")))
-except ValueError:
-    pass
-
-workers = sorted(glob.glob(os.path.join(DIAG, "Worker_*.log")))[-60:]
 print(json.dumps({
     "collectedAt": int(time.time() * 1000),
     "hostname": sh("hostname").strip(),
     "vmUptimeSec": int(float(read("/proc/uptime").split()[0] or 0)),
     "load": [float(x) for x in read("/proc/loadavg").split()[:3]],
+    "cpus": os.cpu_count(),
     "memTotal": mem.get("MemTotal"),
     "memAvailable": mem.get("MemAvailable"),
     "diskTotal": disk.f_blocks * disk.f_frsize,
     "diskFree": disk.f_bavail * disk.f_frsize,
-    "runnerName": config.get("agentName"),
-    "runnerUrl": config.get("gitHubUrl"),
-    "listener": procs(r"Runner\.Listener run"),
-    "worker": procs(r"Runner\.Worker"),
-    "pm2": pm2_proc(),
-    "runnerEvents": runner_events(),
-    "workers": [worker_record(p) for p in workers],
+    "runners": [runner(d, procs, apps) for d in dirs],
 }))
 `;

@@ -30,7 +30,7 @@ const VIEWS: { id: VpcViewId; label: string; hint: string }[] = [
   { id: "load-balancers", label: "Load balancers", hint: "Listeners, rules, target health" },
   { id: "subnets", label: "Subnets", hint: "Capacity and placement" },
   { id: "routing", label: "Routing", hint: "Route tables and route tester" },
-  { id: "security", label: "Security", hint: "Security groups and NACLs" },
+  { id: "security", label: "Security", hint: "Traffic tester, security groups, NACLs" },
   { id: "connectivity", label: "Connectivity", hint: "Gateways, endpoints, peering" },
   { id: "planner", label: "Planner", hint: "CIDR map and layout helper" },
   { id: "review", label: "Review", hint: "Design health findings" },
@@ -325,7 +325,9 @@ export function VpcDetailView({ vpcId }: { vpcId: string }) {
         )}
         {view === "subnets" && <SubnetsView vpc={vpc} region={region} onNavigate={navigate} />}
         {view === "routing" && <RoutingView vpc={vpc} region={region} initialFrom={search.get("from") ?? undefined} />}
-        {view === "security" && <SecurityView vpc={vpc} region={region} focusId={search.get("focus") ?? undefined} />}
+        {view === "security" && (
+          <SecurityView vpc={vpc} region={region} focusId={search.get("focus") ?? undefined} testTo={search.get("to") ?? undefined} />
+        )}
         {view === "connectivity" && <ConnectivityView vpc={vpc} region={region} />}
         {view === "planner" && <PlannerView vpc={vpc} others={vpcs} />}
         {view === "review" && <ReviewView vpc={vpc} onNavigate={navigate} onOpenResource={openResource} />}

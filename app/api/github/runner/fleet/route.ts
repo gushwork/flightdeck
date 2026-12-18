@@ -1,5 +1,15 @@
 import { NextResponse } from "next/server";
-import { createRunnerVm, getFleet, killRunnerVm, listOperations, removeRegistration } from "@/lib/runner/fleet";
+import {
+  addRunners,
+  createRunnerVm,
+  getFleet,
+  killRunnerVm,
+  listOperations,
+  removeRegistration,
+  removeRunners,
+  setRunnerCount,
+  setRunnerLabels,
+} from "@/lib/runner/fleet";
 import { parseLabels } from "@/lib/runner/fleet-plan";
 import type { RunnerFleetAction } from "@/lib/runner/types";
 import { isSameOriginJson } from "@/lib/same-origin";
@@ -18,9 +28,31 @@ export async function GET(req: Request) {
   }
 }
 
+const MAX_IDS = 100;
+
+const isId = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v > 0;
+const isCount = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 100;
+
+function labelsOf(v: unknown): string[] | null {
+  if (v === undefined) return [];
+  if (!Array.isArray(v) || v.some((l) => typeof l !== "string")) return null;
+  return parseLabels((v as string[]).join(","));
+}
+
+function idsOf(v: unknown): number[] | null {
+  return Array.isArray(v) && v.length > 0 && v.length <= MAX_IDS && v.every(isId) ? (v as number[]) : null;
+}
+
 function parseAction(body: unknown): RunnerFleetAction | null {
   if (!body || typeof body !== "object") return null;
   const b = body as Record<string, unknown>;
+  const labels = labelsOf(b.labels);
+  if ((b.action === "add-runners" || b.action === "set-runner-count") && typeof b.vm === "string" && isCount(b.count) && labels) {
+    return { action: b.action, vm: b.vm, count: b.count, labels };
+  }
+  const runnerIds = idsOf(b.runnerIds);
+  if (b.action === "remove-runners" && typeof b.vm === "string" && runnerIds) return { action: "remove-runners", vm: b.vm, runnerIds };
+  if (b.action === "set-labels" && runnerIds && labels) return { action: "set-labels", runnerIds, labels };
   if (b.action === "kill" && typeof b.vm === "string" && typeof b.confirm === "string") {
     return { action: "kill", vm: b.vm, confirm: b.confirm };
   }
@@ -40,8 +72,10 @@ function parseAction(body: unknown): RunnerFleetAction | null {
 
 /**
  * Body: `{ action: "create", input: { name, size, labels } }`, `{ action: "kill", vm, confirm }`
- * (confirm must equal vm) or `{ action: "remove-registration", runnerId }`.
- * Create and kill run in the background and return `{ operation }`.
+ * (confirm must equal vm), `{ action: "remove-registration", runnerId }`,
+ * `{ action: "add-runners" | "set-runner-count", vm, count, labels }`, `{ action: "remove-runners", vm, runnerIds }`
+ * or `{ action: "set-labels", runnerIds, labels }`.
+ * Create, kill and runner changes run in the background and return `{ operation }`; set-labels returns `{ failed }`.
  */
 export async function POST(req: Request) {
   if (!isSameOriginJson(req)) {
@@ -52,6 +86,12 @@ export async function POST(req: Request) {
   try {
     if (input.action === "create") return NextResponse.json({ operation: await createRunnerVm(input.input) });
     if (input.action === "kill") return NextResponse.json({ operation: await killRunnerVm(input.vm, input.confirm) });
+    if (input.action === "add-runners") return NextResponse.json({ operation: await addRunners(input.vm, input.count, input.labels) });
+    if (input.action === "remove-runners") return NextResponse.json({ operation: await removeRunners(input.vm, input.runnerIds) });
+    if (input.action === "set-runner-count") {
+      return NextResponse.json({ operation: await setRunnerCount(input.vm, input.count, input.labels) });
+    }
+    if (input.action === "set-labels") return NextResponse.json(await setRunnerLabels(input.runnerIds, input.labels));
     await removeRegistration(input.runnerId);
     return NextResponse.json({ ok: true });
   } catch (err) {

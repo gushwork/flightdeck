@@ -16,8 +16,12 @@ const TONE_CLASS: Record<Tone, string> = {
   accent: "border-(--accent)/20 bg-(--accent-muted) text-(--accent)",
   warn: "border-(--warn)/20 bg-(--warn-muted) text-(--warn)",
   danger: "border-(--danger)/20 bg-(--danger-muted) text-(--danger)",
-  muted: "border-(--border) bg-(--bg-muted) text-(--text-muted)",
+  muted: "border-(--border) bg-(--bg-muted) text-(--text-secondary)",
 };
+
+/** Header row of a data table: a recessed band so it reads apart from the rows below. */
+export const theadRow = "border-b border-(--border) bg-(--bg-inset) text-(--text-secondary)";
+export const thCell = "px-3 py-2 text-[11px] font-semibold";
 
 export function Chip({
   tone = "muted",

@@ -1,5 +1,6 @@
 import { githubFetch, getGithubToken, invalidateMemo, memoize } from "./client";
 import { parallelPool } from "./parallel-pool";
+import { parseWorkflowTriggers } from "./workflow-triggers";
 import {
   computeSummary,
   type GHRepo,
@@ -295,6 +296,7 @@ export async function getWorkflowDetail(
   if (file.status === "fulfilled") {
     wf.yamlContent = file.value.content;
     wf.yamlTruncated = file.value.truncated;
+    wf.triggers = file.value.content ? parseWorkflowTriggers(file.value.content) : null;
   }
 
   return wf;

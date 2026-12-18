@@ -4,6 +4,8 @@ import {
   normalizeResult,
   parseRunnerEvents,
   toIso,
+  vmState,
+  type RawRunner,
   type RawSnapshot,
   type RawWorkerLog,
 } from "./parse";
@@ -21,24 +23,33 @@ function worker(over: Partial<RawWorkerLog>): RawWorkerLog {
   return { file: "Worker_x.log", startedAt: null, endedAt: null, finished: true, ...over };
 }
 
-function raw(over: Partial<RawSnapshot>): RawSnapshot {
+function runner(over: Partial<RawRunner>): RawRunner {
+  return {
+    dir: "/home/azureuser/actions-runner",
+    runnerName: "github-runner-001",
+    runnerUrl: "https://github.com/enterprises/gushwork-ai",
+    listener: { pid: 1, elapsedSec: 60 },
+    worker: null,
+    supervisor: null,
+    runnerEvents: EVENTS,
+    workers: [],
+    ...over,
+  };
+}
+
+/** A VM with one runner; `over` changes that runner. */
+function raw(over: Partial<RawRunner>, runners?: RawRunner[]): RawSnapshot {
   return {
     collectedAt: Date.parse("2026-10-24T18:00:00Z"),
     hostname: "github-runner-001",
     vmUptimeSec: 100,
     load: [0.1, 0.2, 0.3],
+    cpus: 4,
     memTotal: 16,
     memAvailable: 8,
     diskTotal: 100,
     diskFree: 50,
-    runnerName: "github-runner-001",
-    runnerUrl: "https://github.com/enterprises/gushwork-ai",
-    listener: { pid: 1, elapsedSec: 60 },
-    worker: null,
-    pm2: null,
-    runnerEvents: EVENTS,
-    workers: [],
-    ...over,
+    runners: runners ?? [runner(over)],
   };
 }
 
@@ -133,5 +144,57 @@ describe("buildSnapshot", () => {
 
   it("is offline when the listener process is gone", () => {
     expect(buildSnapshot(raw({ listener: null })).state).toBe("offline");
+  });
+});
+
+describe("several runners on one VM", () => {
+  const second = runner({
+    dir: "/home/azureuser/runners/github-runner-001-2",
+    runnerName: "github-runner-001-2",
+    listener: { pid: 2, elapsedSec: 30 },
+    worker: { pid: 3, elapsedSec: 10 },
+    supervisor: { kind: "pm2", name: "github-runner-001-2", status: "online", restarts: 1 },
+    runnerEvents: [
+      "[2026-10-24 17:50:00Z INFO JobDispatcher] Job request 0 for plan plan-x job job-x received.",
+      "[2026-10-24 17:50:00Z INFO Terminal] WRITE LINE: 2026-10-24 17:50:00Z: Running job: lint",
+    ],
+    workers: [worker({ file: "Worker_x.log", planId: "plan-x", finished: false, startedAt: "2026-10-24 17:50:00", version: "2.340.0" })],
+  });
+  const first = runner({ supervisor: { kind: "systemd", name: "actions.runner.x.service", status: "active", restarts: 0 } });
+
+  it("lists each runner with its own state, supervisor and current job", () => {
+    const snap = buildSnapshot(raw({}, [first, second]));
+    expect(snap.runners.map((r) => [r.name, r.state, r.supervisor?.kind])).toEqual([
+      ["github-runner-001", "idle", "systemd"],
+      ["github-runner-001-2", "busy", "pm2"],
+    ]);
+    expect(snap.runners[1].currentJob).toMatchObject({ id: "plan-x", runner: "github-runner-001-2" });
+    expect(snap.state).toBe("busy");
+    expect(snap.currentJob?.id).toBe("plan-x");
+    expect(snap.vm.cpus).toBe(4);
+  });
+
+  it("merges every runner's jobs newest first, tagged with the runner they ran on", () => {
+    const snap = buildSnapshot(raw({}, [first, second]));
+    expect(snap.jobs.map((j) => [j.id, j.runner])).toEqual([
+      ["plan-x", "github-runner-001-2"],
+      ["plan-b", "github-runner-001"],
+      ["plan-a", "github-runner-001"],
+    ]);
+    expect(snap.stats.total).toBe(3);
+    expect(snap.runnerName).toBe("github-runner-001");
+    expect(snap.runnerVersion).toBe("2.340.0");
+  });
+
+  it("is offline with no runner folders", () => {
+    const snap = buildSnapshot(raw({}, []));
+    expect(snap).toMatchObject({ state: "offline", runnerName: null, runners: [], jobs: [] });
+  });
+
+  it("rolls runner states up to the VM", () => {
+    expect(vmState(["offline", "idle"])).toBe("idle");
+    expect(vmState(["idle", "busy"])).toBe("busy");
+    expect(vmState(["offline"])).toBe("offline");
+    expect(vmState([])).toBe("offline");
   });
 });

@@ -5,7 +5,8 @@ import { cn } from "@/lib/utils";
 import { consoleUrl } from "@/lib/vpc/links";
 import { isWorldRule, riskyInbound, worldRisk } from "@/lib/vpc/review";
 import type { AclEntry, SgRule, VpcDetail, VpcNetworkAcl, VpcSecurityGroup } from "@/lib/vpc/types";
-import { Card, Chip, ConsoleLink, CopyId, EmptyState, FilterChip, SectionTitle, focusRing, inputClass, mono, plural, useSearchFocus } from "./ui";
+import { TrafficTester } from "./traffic-tester";
+import { Card, Chip, ConsoleLink, CopyId, EmptyState, FilterChip, SectionTitle, focusRing, inputClass, mono, plural, theadRow, useSearchFocus } from "./ui";
 
 function RuleTable({ title, rules }: { title: string; rules: SgRule[] }) {
   return (
@@ -14,13 +15,14 @@ function RuleTable({ title, rules }: { title: string; rules: SgRule[] }) {
       {rules.length === 0 ? (
         <p className="text-xs text-(--text-faint)">No rules — all {title.toLowerCase()} traffic is denied.</p>
       ) : (
-        <table className="w-full text-left text-[11px]">
+        <div className="overflow-hidden rounded-lg border border-(--border-hairline)">
+          <table className="w-full text-left text-[11px]">
           <thead>
-            <tr className="text-(--text-muted)">
-              <th className="py-1 font-medium">Protocol</th>
-              <th className="py-1 font-medium">Ports</th>
-              <th className="py-1 font-medium">{title === "Inbound" ? "Source" : "Destination"}</th>
-              <th className="py-1 font-medium">Description</th>
+            <tr className={theadRow}>
+              <th className="px-2 py-1.5 font-semibold">Protocol</th>
+              <th className="px-2 py-1.5 font-semibold">Ports</th>
+              <th className="px-2 py-1.5 font-semibold">{title === "Inbound" ? "Source" : "Destination"}</th>
+              <th className="px-2 py-1.5 font-semibold">Description</th>
             </tr>
           </thead>
           <tbody className={mono}>
@@ -28,19 +30,20 @@ function RuleTable({ title, rules }: { title: string; rules: SgRule[] }) {
               const risk = worldRisk(r);
               return (
                 <tr key={`${r.source}-${r.ports}-${i}`} className="border-t border-(--border-hairline)">
-                  <td className="py-1 text-(--text-secondary)">{r.protocol}</td>
-                  <td className="py-1 text-(--text-secondary)">{r.ports}</td>
-                  <td className="py-1">
+                  <td className="px-2 py-1 text-(--text-secondary)">{r.protocol}</td>
+                  <td className="px-2 py-1 text-(--text-secondary)">{r.ports}</td>
+                  <td className="px-2 py-1">
                     <Chip tone={risk === "high" ? "danger" : risk === "medium" ? "warn" : r.sourceKind === "sg" ? "accent" : "muted"}>
                       {isWorldRule(r) ? `${r.source} · anywhere` : r.source}
                     </Chip>
                   </td>
-                  <td className="py-1 font-sans text-(--text-muted)">{r.description}</td>
+                  <td className="px-2 py-1 font-sans text-(--text-muted)">{r.description}</td>
                 </tr>
               );
             })}
           </tbody>
-        </table>
+          </table>
+        </div>
       )}
     </div>
   );
@@ -91,11 +94,12 @@ function AclTable({ title, entries }: { title: string; entries: AclEntry[] }) {
   return (
     <div>
       <p className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-(--text-muted)">{title}</p>
+      <div className="overflow-hidden rounded-lg border border-(--border-hairline)">
       <table className="w-full text-left text-[11px]">
         <thead>
-          <tr className="text-(--text-muted)">
+          <tr className={theadRow}>
             {["Rule", "Protocol", "Ports", "CIDR", "Action"].map((h) => (
-              <th key={h} className="py-1 font-medium">
+              <th key={h} className="px-2 py-1.5 font-semibold">
                 {h}
               </th>
             ))}
@@ -104,17 +108,18 @@ function AclTable({ title, entries }: { title: string; entries: AclEntry[] }) {
         <tbody className={mono}>
           {entries.map((e) => (
             <tr key={`${e.rule}-${e.cidr}`} className="border-t border-(--border-hairline)">
-              <td className="py-1 text-(--text-secondary)">{e.rule}</td>
-              <td className="py-1 text-(--text-secondary)">{e.protocol}</td>
-              <td className="py-1 text-(--text-secondary)">{e.ports}</td>
-              <td className="py-1 text-(--text-secondary)">{e.cidr}</td>
-              <td className="py-1">
+              <td className="px-2 py-1 text-(--text-secondary)">{e.rule}</td>
+              <td className="px-2 py-1 text-(--text-secondary)">{e.protocol}</td>
+              <td className="px-2 py-1 text-(--text-secondary)">{e.ports}</td>
+              <td className="px-2 py-1 text-(--text-secondary)">{e.cidr}</td>
+              <td className="px-2 py-1">
                 <Chip tone={e.action === "allow" ? "success" : "danger"}>{e.action}</Chip>
               </td>
             </tr>
           ))}
         </tbody>
       </table>
+      </div>
     </div>
   );
 }
@@ -150,7 +155,7 @@ function AclCard({ acl, vpc, region }: { acl: VpcNetworkAcl; vpc: VpcDetail; reg
   );
 }
 
-export function SecurityView({ vpc, region, focusId }: { vpc: VpcDetail; region: string; focusId?: string }) {
+export function SecurityView({ vpc, region, focusId, testTo }: { vpc: VpcDetail; region: string; focusId?: string; testTo?: string }) {
   const searchRef = useSearchFocus();
   const [query, setQuery] = useState("");
   const [riskyOnly, setRiskyOnly] = useState(false);
@@ -173,6 +178,8 @@ export function SecurityView({ vpc, region, focusId }: { vpc: VpcDetail; region:
 
   return (
     <div className="space-y-6">
+      <TrafficTester vpc={vpc} region={region} initialTo={testTo} />
+
       <div>
         <SectionTitle>Security groups ({vpc.securityGroups.length})</SectionTitle>
         <div className="mb-3 flex flex-wrap items-center gap-2">

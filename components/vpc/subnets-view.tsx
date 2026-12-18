@@ -17,6 +17,8 @@ import {
   focusRing,
   inputClass,
   mono,
+  thCell,
+  theadRow,
   useSearchFocus,
 } from "./ui";
 
@@ -66,7 +68,7 @@ export function SubnetsView({ vpc, region, onNavigate }: Props) {
   }, [vpc.subnets, query, tiers, sort]);
 
   const head = (key: SortKey, label: string) => (
-    <th key={key} className="px-3 py-2 font-medium">
+    <th key={key} className={thCell}>
       <button
         type="button"
         onClick={() => setSort((p) => ({ key, dir: p.key === key ? (p.dir === 1 ? -1 : 1) : 1 }))}
@@ -112,16 +114,16 @@ export function SubnetsView({ vpc, region, onNavigate }: Props) {
       <Card className="overflow-x-auto p-0">
         <table className="w-full min-w-[980px] text-left text-xs">
           <thead>
-            <tr className="border-b border-(--border-hairline) text-(--text-muted)">
+            <tr className={theadRow}>
               {head("name", "Name")}
               {head("cidr", "CIDR")}
               {head("az", "AZ")}
               {head("tier", "Tier")}
               {head("used", "Utilisation")}
-              <th className="px-3 py-2 font-medium">Contents</th>
-              <th className="px-3 py-2 font-medium">Route table</th>
-              <th className="px-3 py-2 font-medium">NACL</th>
-              <th className="px-3 py-2" />
+              <th className={thCell}>Contents</th>
+              <th className={thCell}>Route table</th>
+              <th className={thCell}>NACL</th>
+              <th className={thCell} />
             </tr>
           </thead>
           <tbody>

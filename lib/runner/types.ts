@@ -43,25 +43,52 @@ export interface RunnerHistoryStats {
   oldestAt: string | null;
 }
 
+/** What keeps a runner's listener running: a pm2 app or a systemd unit (from `svc.sh install`). */
+export interface RunnerSupervisor {
+  kind: "pm2" | "systemd";
+  name: string | null;
+  status: string | null;
+  restarts: number | null;
+}
+
+/** One runner installed on the VM (`~/actions-runner` or `~/runners/<name>`). */
+export interface RunnerOnVm {
+  name: string | null;
+  /** Folder on the VM. */
+  dir: string;
+  state: RunnerState;
+  version: string | null;
+  supervisor: RunnerSupervisor | null;
+  listenerUptimeSec: number | null;
+  currentJob: RunnerJob | null;
+}
+
 export interface RunnerSnapshot {
   collectedAt: string;
+  /** Busy if any runner on the VM is busy, idle if any listener runs, else offline. */
   state: RunnerState;
+  /** First runner found on the VM (the page header and the GitHub scope lookup use it). */
   runnerName: string | null;
   runnerUrl: string | null;
   runnerVersion: string | null;
   hostname: string | null;
-  /** How the listener is supervised (pm2 app), if any. */
-  supervisor: { name: string | null; status: string | null; restarts: number | null } | null;
+  /** Supervisor of the first runner. */
+  supervisor: RunnerSupervisor | null;
   listenerUptimeSec: number | null;
+  /** Every runner installed on the VM. */
+  runners: RunnerOnVm[];
   vm: {
     uptimeSec: number | null;
     load: number[];
+    cpus: number | null;
     memTotal: number | null;
     memAvailable: number | null;
     diskTotal: number | null;
     diskFree: number | null;
   };
+  /** First running job across all runners. */
   currentJob: RunnerJob | null;
+  /** Every runner's history, newest first. */
   jobs: RunnerJob[];
   stats: RunnerHistoryStats;
 }
@@ -133,16 +160,24 @@ export interface RunnerVm {
   createdByFlightdeck: boolean;
   /** The VM the rest of this page reads (Settings → Runner VM host). */
   isConfigured: boolean;
-  runner: GhRunnerInfo | null;
+  /**
+   * GitHub runners on this VM, by name: the VM's own name first, then `<vm>-2`, `<vm>-3`…
+   * (see `groupRunners` in fleet-plan.ts).
+   */
+  runners: GhRunnerInfo[];
+  /** From the VM size; null when Azure did not say. */
+  capacity: { vcpus: number; memoryGb: number } | null;
 }
 
-export type RunnerOperationKind = "create" | "kill";
+export type RunnerOperationKind = "create" | "kill" | "add-runners" | "remove-runners";
 
-/** A create or kill running in the background on the Flightdeck server. */
+/** A background change on the Flightdeck server: create or kill a VM, add or remove runners on one. */
 export interface RunnerOperation {
   id: string;
   kind: RunnerOperationKind;
   vm: string;
+  /** One line for the activity log, e.g. "Add 2 runners to github-runner-001". */
+  summary: string;
   status: "running" | "succeeded" | "failed";
   startedAt: string;
   finishedAt: string | null;
@@ -183,7 +218,16 @@ export interface CreateRunnerVmInput {
 export type RunnerFleetAction =
   | { action: "create"; input: CreateRunnerVmInput }
   | { action: "kill"; vm: string; confirm: string }
-  | { action: "remove-registration"; runnerId: number };
+  | { action: "remove-registration"; runnerId: number }
+  | { action: "add-runners"; vm: string; count: number; labels: string[] }
+  | { action: "remove-runners"; vm: string; runnerIds: number[] }
+  | { action: "set-runner-count"; vm: string; count: number; labels: string[] }
+  | { action: "set-labels"; runnerIds: number[]; labels: string[] };
+
+/** Reply to `set-labels`: runners GitHub refused, with its message. The rest changed. */
+export interface SetLabelsResult {
+  failed: { runnerId: number; name: string; error: string }[];
+}
 
 /** Settings-page view of the runner VM connection. */
 export interface RunnerConfigView {

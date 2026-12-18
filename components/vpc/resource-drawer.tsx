@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 import { consoleUrl } from "@/lib/vpc/links";
 import { KIND_LABEL, LB_LABEL, type ResourceRow } from "@/lib/vpc/resources";
 import { riskyInbound } from "@/lib/vpc/review";
+import { isTrafficTestable } from "@/lib/vpc/traffic";
 import type { VpcDetail, VpcViewId } from "@/lib/vpc/types";
 import { Chip, ConsoleLink, CopyId, GhostButton, StateChip, TierChip, focusRing, mono, plural } from "./ui";
 
@@ -200,7 +201,14 @@ export function ResourceDrawer({ vpc, region, row, onClose, onNavigate }: Props)
         </div>
 
         <div className="flex items-center justify-between gap-2 border-t border-(--border-hairline) px-5 py-3">
-          <GhostButton onClick={() => onNavigate("resources")}>All resources</GhostButton>
+          <div className="flex items-center gap-2">
+            <GhostButton onClick={() => onNavigate("resources")}>All resources</GhostButton>
+            {isTrafficTestable(row) && (
+              <GhostButton onClick={() => onNavigate("security", { to: row.key })} title="Check what can reach this resource">
+                Test traffic
+              </GhostButton>
+            )}
+          </div>
           <ConsoleLink href={row.href ?? consoleUrl(region, row.consoleType, row.lbArn ?? row.id)} label="Open in console" />
         </div>
       </aside>

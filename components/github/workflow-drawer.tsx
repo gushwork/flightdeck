@@ -7,6 +7,7 @@ import { useGithubData } from "@/lib/context/github-data-provider";
 import { useRunMutations } from "@/components/github/use-run-mutations";
 import { WorkflowBadgeImage } from "@/components/github/workflow-badge-image";
 import { WorkflowDispatchForm } from "@/components/github/workflow-dispatch-form";
+import { TriggerTester } from "@/components/github/trigger-tester";
 import {
   StatusIcon,
   ElapsedTimer,
@@ -76,7 +77,7 @@ export function WorkflowDrawer({
   const [error, setError] = useState<string | null>(null);
   const [actionPending, setActionPending] = useState<string | null>(null);
   const [dispatchOpen, setDispatchOpen] = useState(false);
-  const [tab, setTab] = useState<"overview" | "yaml" | "runs">("overview");
+  const [tab, setTab] = useState<"overview" | "yaml" | "runs" | "triggers">("overview");
   const drawerRef = useRef<HTMLDivElement>(null);
 
   const fetchDetail = useCallback(async () => {
@@ -178,7 +179,7 @@ export function WorkflowDrawer({
 
         {/* Tabs */}
         <div className="flex shrink-0 border-b border-(--border-hairline) px-5">
-          {(["overview", "runs", "yaml"] as const).map((t) => (
+          {(["overview", "runs", "triggers", "yaml"] as const).map((t) => (
             <button
               key={t}
               type="button"
@@ -189,7 +190,7 @@ export function WorkflowDrawer({
                   : "border-transparent text-(--text-muted) hover:text-(--text-secondary)"
               }`}
             >
-              {t === "overview" ? "Overview" : t === "runs" ? "Runs" : "YAML"}
+              {t === "overview" ? "Overview" : t === "runs" ? "Runs" : t === "triggers" ? "Triggers" : "YAML"}
             </button>
           ))}
         </div>
@@ -215,6 +216,8 @@ export function WorkflowDrawer({
                 mutationError={mutationError}
                 onClearMutationError={clearError}
               />
+            ) : detail && tab === "triggers" ? (
+              <TriggerTester triggers={detail.triggers} />
             ) : detail && tab === "yaml" ? (
               <YamlTab detail={detail} />
             ) : null}

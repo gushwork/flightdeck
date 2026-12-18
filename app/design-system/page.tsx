@@ -58,6 +58,8 @@ export default function DesignSystemPage() {
                 ["--text-secondary", "Supporting text, descriptions"],
                 ["--text-muted", "Placeholder, labels, captions"],
                 ["--text-faint", "Disabled states, ghost text"],
+                ["--bg-deep", "Page canvas (warm grey) behind white cards"],
+                ["--bg-inset", "Table header bands and recessed panels inside a card"],
                 ["--bg-muted", "Subtle surface tint, code chips"],
                 ["--bg-elevated", "Card and panel backgrounds"],
                 ["--bg-card", "Card background (alias for elevated)"],
