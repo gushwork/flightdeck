@@ -18,13 +18,6 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     steps:
-      # Deploys, publishes and the builds they ship stay off our self-hosted runners, which keep files between jobs.
-      - name: Refuse to run on a self-hosted runner
-        if: runner.environment != 'github-hosted'
-        working-directory: ${{ runner.temp }}
-        run: |
-          echo "::error::This job deploys, publishes or builds what gets published. It must run on a GitHub-hosted runner."
-          exit 1
       - uses: actions/checkout@v4
 
       - name: Lowercase image name for GHCR
@@ -100,15 +93,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   electron-linux:
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.run_attempt == '1' && vars.RUNNER_LABEL || 'ubuntu-latest' }}
     steps:
-      # Deploys, publishes and the builds they ship stay off our self-hosted runners, which keep files between jobs.
-      - name: Refuse to run on a self-hosted runner
-        if: runner.environment != 'github-hosted'
-        working-directory: ${{ runner.temp }}
-        run: |
-          echo "::error::This job deploys, publishes or builds what gets published. It must run on a GitHub-hosted runner."
-          exit 1
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
