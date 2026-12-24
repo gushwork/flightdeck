@@ -93,7 +93,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   electron-linux:
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.run_attempt == '1' && vars.RUNNER_LABEL || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
 
