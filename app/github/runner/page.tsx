@@ -3,10 +3,8 @@
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { RunConclusion, RunStatus } from "@/lib/github/types";
 import type {
   RunnerJob,
-  RunnerJobResult,
   RunnerOnVm,
   RunnerSnapshot,
   RunnerSshAccess,
@@ -14,12 +12,11 @@ import type {
   RunnerSupervisor,
 } from "@/lib/runner/types";
 import { cn } from "@/lib/utils";
+import { JobResultFilter, RunnerJobRow, type JobFilter } from "@/components/github/runner-job-row";
 import { RunnerFleetPanel, type RunnerFleetSummary } from "@/components/github/runner-fleet";
 import { RunnerSshAccessPanel } from "@/components/github/runner-ssh-access";
 import {
   ElapsedTimer,
-  EventBadge,
-  StatusIcon,
   formatDuration,
   relativeTime,
 } from "@/components/github/run-utils";
@@ -31,8 +28,6 @@ const RECENT_JOBS = 5;
 
 const focusRing = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent)/20";
 const mono = "font-(family-name:--font-mono)";
-
-type ResultFilter = "all" | "failure" | "success";
 
 type TabId = "status" | "jobs" | "vms" | "ssh";
 
@@ -49,20 +44,6 @@ const STATE_META: Record<RunnerState, { label: string; color: string; hint: stri
   offline: { label: "Offline", color: "var(--danger)", hint: "Runner listener is not running on the VM" },
 };
 
-function iconFor(result: RunnerJobResult): { status: RunStatus; conclusion: RunConclusion } {
-  switch (result) {
-    case "running":
-      return { status: "in_progress", conclusion: null };
-    case "success":
-    case "failure":
-    case "cancelled":
-    case "skipped":
-      return { status: "completed", conclusion: result };
-    default:
-      return { status: "completed", conclusion: null };
-  }
-}
-
 function formatUptime(sec: number | null): string {
   if (sec === null) return "—";
   const days = Math.floor(sec / 86_400);
@@ -75,10 +56,6 @@ function gb(bytes: number | null): string {
 
 function usedPercent(total: number | null, free: number | null): number | null {
   return total && free !== null ? Math.round(((total - free) / total) * 100) : null;
-}
-
-function shortRef(ref: string | null): string | null {
-  return ref ? ref.replace(/^refs\/(heads|tags)\//, "") : null;
 }
 
 /** "github-runner-001", or "3 runners · 1 busy" when the VM has several. */
@@ -178,68 +155,6 @@ function RunnerRow({ runner }: { runner: RunnerOnVm }) {
   );
 }
 
-function JobRow({ job }: { job: RunnerJob }) {
-  const { status, conclusion } = iconFor(job.result);
-  const runUrl = job.repo && job.runId ? `https://github.com/${job.repo}/actions/runs/${job.runId}` : null;
-  const ref = shortRef(job.ref);
-
-  return (
-    <li className="flex items-start gap-3 px-4 py-3">
-      <div className="mt-0.5 shrink-0">
-        <StatusIcon status={status} conclusion={conclusion} />
-      </div>
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span className="truncate text-sm font-medium text-(--text-primary)">{job.name ?? "Unnamed job"}</span>
-          {job.event && <EventBadge event={job.event} />}
-          {job.result === "unknown" && <span className="text-[11px] text-(--text-faint)">no result logged</span>}
-        </div>
-        <div className="mt-0.5 truncate text-xs text-(--text-muted)">
-          {job.workflow ?? "workflow unavailable"}
-          {job.runNumber && ` · #${job.runNumber}`}
-        </div>
-        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-(--text-muted)">
-          {job.repo &&
-            (runUrl ? (
-              <a href={runUrl} target="_blank" rel="noopener noreferrer" className={`${mono} hover:text-(--accent) ${focusRing}`}>
-                {job.repo} ↗
-              </a>
-            ) : (
-              <span className={mono}>{job.repo}</span>
-            ))}
-          {ref && <span className={mono}>{ref}</span>}
-          {job.actor && <span>{job.actor}</span>}
-          {job.runner && (
-            <span className="inline-flex items-center gap-1" title={`Ran on ${job.runner}`}>
-              <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
-                <rect x="2" y="2.5" width="12" height="4.5" rx="1" />
-                <rect x="2" y="9" width="12" height="4.5" rx="1" />
-                <path d="M4.5 4.75h.01M4.5 11.25h.01" strokeLinecap="round" strokeWidth="2" />
-              </svg>
-              <span className="sr-only">Ran on </span>
-              <span className={mono}>{job.runner}</span>
-            </span>
-          )}
-        </div>
-      </div>
-      <div className="shrink-0 text-right text-xs text-(--text-muted)">
-        <div className={`${mono} tabular-nums text-(--text-secondary)`}>
-          {job.result === "running" && job.startedAt ? (
-            <ElapsedTimer startedAt={job.startedAt} />
-          ) : job.durationSec !== null ? (
-            formatDuration(job.durationSec)
-          ) : (
-            "—"
-          )}
-        </div>
-        <div className="mt-0.5" title={job.startedAt ?? undefined}>
-          {job.startedAt ? relativeTime(job.startedAt) : "—"}
-        </div>
-      </div>
-    </li>
-  );
-}
-
 function JobList({ jobs, empty }: { jobs: RunnerJob[]; empty: string }) {
   if (jobs.length === 0) {
     return (
@@ -251,7 +166,7 @@ function JobList({ jobs, empty }: { jobs: RunnerJob[]; empty: string }) {
   return (
     <ul className="divide-y divide-(--border-hairline) overflow-hidden rounded-xl border border-(--border-hairline) bg-(--bg-elevated) shadow-sm">
       {jobs.map((job) => (
-        <JobRow key={job.id} job={job} />
+        <RunnerJobRow key={job.id} job={job} />
       ))}
     </ul>
   );
@@ -291,7 +206,7 @@ function RunnerPageInner() {
   const snapshot = result?.vm === vm ? result.snapshot : null;
   const error = failure?.vm === vm ? failure.message : null;
   const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState<ResultFilter>("all");
+  const [filter, setFilter] = useState<JobFilter>("all");
   const [access, setAccess] = useState<RunnerSshAccess | null>(null);
   const [fleet, setFleet] = useState<RunnerFleetSummary | null>(null);
   const stateRef = useRef<RunnerState | null>(null);
@@ -390,15 +305,6 @@ function RunnerPageInner() {
     if (wasBlocked && !sshBlocked) void load();
   }, [sshBlocked, load]);
 
-  const counts = useMemo(() => {
-    const all = snapshot?.jobs ?? [];
-    return {
-      all: all.length,
-      failure: all.filter((j) => j.result === "failure").length,
-      success: all.filter((j) => j.result === "success").length,
-    };
-  }, [snapshot]);
-
   const jobs = useMemo(() => {
     if (!snapshot) return [];
     if (filter === "all") return snapshot.jobs;
@@ -419,7 +325,7 @@ function RunnerPageInner() {
 
   const badges: Partial<Record<TabId, React.ReactNode>> = {
     jobs: snapshot ? (
-      <span className={`rounded-lg bg-(--bg-muted) px-1.5 text-[10px] tabular-nums text-(--text-muted) ${mono}`}>{counts.all}</span>
+      <span className={`rounded-lg bg-(--bg-muted) px-1.5 text-[10px] tabular-nums text-(--text-muted) ${mono}`}>{snapshot.jobs.length}</span>
     ) : null,
     vms: fleet ? (
       <span className="flex items-center gap-1">
@@ -679,26 +585,7 @@ function RunnerPageInner() {
                 {stats?.oldestAt && `. Oldest kept job started ${relativeTime(stats.oldestAt)}`}.
                 {showVmPicker && " Switch VMs with the picker at the top."}
               </p>
-              <div className="flex gap-1" role="group" aria-label="Filter by result">
-                {(["all", "failure", "success"] as const).map((f) => (
-                  <button
-                    key={f}
-                    type="button"
-                    onClick={() => setFilter(f)}
-                    aria-pressed={filter === f}
-                    className={cn(
-                      "flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors",
-                      focusRing,
-                      filter === f
-                        ? "border-(--accent)/40 bg-(--accent-muted) text-(--accent)"
-                        : "border-(--border-hairline) bg-(--bg-elevated) text-(--text-secondary) hover:bg-(--bg-hover)",
-                    )}
-                  >
-                    {f === "all" ? "All" : f === "failure" ? "Failed" : "Succeeded"}
-                    <span className={`${mono} tabular-nums opacity-70`}>{counts[f]}</span>
-                  </button>
-                ))}
-              </div>
+              <JobResultFilter jobs={snapshot.jobs} value={filter} onChange={setFilter} />
             </div>
             <JobList jobs={jobs} empty={snapshot.jobs.length === 0 ? "No jobs found in the runner logs." : "No jobs match this filter."} />
           </>

@@ -34,6 +34,7 @@ export type NavIconId =
   | "listRuns"
   | "gitBranch"
   | "server"
+  | "cluster"
   | "fly"
   | "flySecrets"
   | "globe"
@@ -187,6 +188,7 @@ export const MODULE_NAV: ModuleNavSection[] = [
           { href: "/github/runs", label: "All runs", icon: "listRuns" },
           { href: "/github/workflows", label: "Workflows", icon: "gitBranch" },
           { href: "/github/runner", label: "Runner", icon: "server" },
+          { href: "/github/aks", label: "AKS runners", icon: "cluster" },
           { href: "/github/secrets", label: "Secrets", icon: "secrets" },
         ],
       },

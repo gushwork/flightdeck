@@ -16,6 +16,7 @@ const BREADCRUMB_LABELS: Record<string, string> = {
   costs: "Cloud spend",
   iam: "IAM",
   "enforce-mfa": "Enforce MFA",
+  aks: "AKS runners",
 };
 
 function deriveBreadcrumb(pathname: string): BreadcrumbItem[] {
